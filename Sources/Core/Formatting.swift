@@ -1,6 +1,16 @@
 import Foundation
 
 public enum Formatting {
+    // Process is short-lived & single-threaded; caching formatters avoids 100+ allocations in interactive browse.
+    private static var formatterCache: [String: NumberFormatter] = [:]
+
+    private static func cachedFormatter(_ key: String, build: () -> NumberFormatter) -> NumberFormatter {
+        if let existing = formatterCache[key] { return existing }
+        let created = build()
+        formatterCache[key] = created
+        return created
+    }
+
     public static func separators(for settings: Settings, locale: Locale) -> (grouping: String, decimal: String) {
         switch settings.numberOutputFormat {
         case .commaDot:
@@ -21,23 +31,20 @@ public enum Formatting {
         locale: Locale,
         allowScientific: Bool = true
     ) -> String {
-        let formatter = NumberFormatter()
         let seps = separators(for: settings, locale: locale)
-        formatter.groupingSeparator = seps.grouping
-        formatter.decimalSeparator = seps.decimal
-        formatter.usesGroupingSeparator = settings.thousandsGroup
-
-        if allowScientific && settings.scientificNotation {
-            formatter.numberStyle = .scientific
-            formatter.maximumFractionDigits = maxFractionDigits
-            return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        let sci = allowScientific && settings.scientificNotation
+        let key = "d|\(seps.grouping)|\(seps.decimal)|\(settings.thousandsGroup)|\(sci)|\(maxFractionDigits)"
+        let formatter = cachedFormatter(key) {
+            let f = NumberFormatter()
+            f.groupingSeparator = seps.grouping
+            f.decimalSeparator = seps.decimal
+            f.usesGroupingSeparator = settings.thousandsGroup
+            f.numberStyle = sci ? .scientific : .decimal
+            f.minimumFractionDigits = 0
+            f.maximumFractionDigits = maxFractionDigits
+            return f
         }
 
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = maxFractionDigits
-
-        // Avoid displaying "-0"
         let cleaned = (abs(value) < 1e-12) ? 0.0 : value
         return formatter.string(from: NSNumber(value: cleaned)) ?? "\(cleaned)"
     }
@@ -49,58 +56,66 @@ public enum Formatting {
         settings: Settings,
         locale: Locale
     ) -> String {
-        let formatter = NumberFormatter()
-        let seps = separators(for: settings, locale: locale)
-        formatter.numberStyle = .decimal
-        formatter.groupingSeparator = seps.grouping
-        formatter.decimalSeparator = seps.decimal
-        formatter.usesGroupingSeparator = settings.thousandsGroup
-        formatter.minimumFractionDigits = 0
-
+        let maxFrac: Int
         if decimals >= 0 {
-            formatter.maximumFractionDigits = decimals
-            if !isCrypto && decimals > 0 {
-                // For fiat with fixed decimals (e.g. 2), show trailing zeros only if fractional or always?
-                // Calculate Anything & Currency Converter: Currency Converter uses min=0, max=2.
-                formatter.minimumFractionDigits = 0
-            }
+            maxFrac = decimals
         } else {
-            // Dynamic precision (-1): preserve significant digits for tiny values (e.g. 100 USD -> BTC)
             let absVal = abs((value as NSDecimalNumber).doubleValue)
             if absVal == 0 {
-                formatter.maximumFractionDigits = 2
+                maxFrac = 2
             } else if absVal >= 100 {
-                formatter.maximumFractionDigits = isCrypto ? 4 : 2
+                maxFrac = isCrypto ? 4 : 2
             } else if absVal >= 1 {
-                formatter.maximumFractionDigits = isCrypto ? 6 : 2
+                maxFrac = isCrypto ? 6 : 2
             } else if absVal >= 0.01 {
-                formatter.maximumFractionDigits = isCrypto ? 6 : 4
+                maxFrac = isCrypto ? 6 : 4
             } else {
-                formatter.maximumFractionDigits = 8
+                maxFrac = 8
             }
+        }
+
+        let seps = separators(for: settings, locale: locale)
+        let key = "m|\(seps.grouping)|\(seps.decimal)|\(settings.thousandsGroup)|\(maxFrac)"
+        let formatter = cachedFormatter(key) {
+            let f = NumberFormatter()
+            f.numberStyle = .decimal
+            f.groupingSeparator = seps.grouping
+            f.decimalSeparator = seps.decimal
+            f.usesGroupingSeparator = settings.thousandsGroup
+            f.minimumFractionDigits = 0
+            f.maximumFractionDigits = maxFrac
+            return f
         }
 
         return formatter.string(from: NSDecimalNumber(decimal: value)) ?? "\(value)"
     }
 
     public static func formatRawDouble(_ value: Double, maxFractionDigits: Int = 8) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = maxFractionDigits
+        let key = "raw|\(maxFractionDigits)"
+        let formatter = cachedFormatter(key) {
+            let f = NumberFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.numberStyle = .decimal
+            f.usesGroupingSeparator = false
+            f.minimumFractionDigits = 0
+            f.maximumFractionDigits = maxFractionDigits
+            return f
+        }
         let cleaned = (abs(value) < 1e-12) ? 0.0 : value
         return formatter.string(from: NSNumber(value: cleaned)) ?? "\(cleaned)"
     }
 
     public static func formatRawDecimal(_ value: Decimal, maxFractionDigits: Int = 8) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = maxFractionDigits
+        let key = "raw|\(maxFractionDigits)"
+        let formatter = cachedFormatter(key) {
+            let f = NumberFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.numberStyle = .decimal
+            f.usesGroupingSeparator = false
+            f.minimumFractionDigits = 0
+            f.maximumFractionDigits = maxFractionDigits
+            return f
+        }
         return formatter.string(from: NSDecimalNumber(decimal: value)) ?? "\(value)"
     }
 

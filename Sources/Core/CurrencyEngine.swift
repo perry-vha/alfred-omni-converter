@@ -53,8 +53,9 @@ public enum CurrencyEngine {
             return ResolvedCurrency(code: upper, name: cryptoName, isCrypto: true)
         }
 
-        // 6. Curated crypto full name
-        for (code, name) in CurrencyData.curatedCryptoNames where name.lowercased() == lower {
+        // 6. Curated crypto full name (O(1) precomputed map)
+        if let code = CurrencyData.curatedCryptoByLowerName[lower],
+           let name = CurrencyData.curatedCryptoNames[code] {
             return ResolvedCurrency(code: code, name: name, isCrypto: true)
         }
 
@@ -106,13 +107,16 @@ public enum CurrencyEngine {
         return (converted, singleUnitRate, note)
     }
 
-    private static func timestampNote(originSnap: RateSourceSnapshot, targetSnap: RateSourceSnapshot) -> String {
+    private static let shortDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateStyle = .short
         df.timeStyle = .short
+        return df
+    }()
 
+    private static func timestampNote(originSnap: RateSourceSnapshot, targetSnap: RateSourceSnapshot) -> String {
         func label(_ snap: RateSourceSnapshot) -> String {
-            let d = df.string(from: snap.updatedAt)
+            let d = shortDateFormatter.string(from: snap.updatedAt)
             return snap.isBundledSeed ? "bundled rates from \(d)" : "\(snap.source) \(d)"
         }
 

@@ -106,9 +106,13 @@ func runGoldens() -> Int32 {
         GoldenCase(name: "pct-as-of", mode: .auto, query: "40 as a % of 50", expectedTitlePrefix: "80%", settingsOverride: nil),
         GoldenCase(name: "pct-spanish", mode: .auto, query: "120 más 30%", expectedTitlePrefix: "156", settingsOverride: nil),
 
-        // --- VAT ---
+        // --- VAT / Tax ---
         GoldenCase(name: "vat-default", mode: .vat, query: "of 400", expectedTitlePrefix: "64", settingsOverride: nil),
+        GoldenCase(name: "tax-on", mode: .vat, query: "on 100 8.875%", expectedTitlePrefix: "8.88", settingsOverride: nil),
         GoldenCase(name: "vat-override", mode: .vat, query: "400 20%", expectedTitlePrefix: "80", settingsOverride: nil),
+        GoldenCase(name: "vat-override-comma", mode: .vat, query: "400 8,5%", expectedTitlePrefix: "34", settingsOverride: nil),
+        GoldenCase(name: "vat-override-nyc", mode: .vat, query: "400 8.875%", expectedTitlePrefix: "35.5", settingsOverride: nil),
+        GoldenCase(name: "collision-bar-psi", mode: .auto, query: "10 bar to psi", expectedTitlePrefix: "145.038 psi", settingsOverride: nil),
 
         // --- CSS Typography ---
         GoldenCase(name: "css-px-em", mode: .auto, query: "12px to em", expectedTitlePrefix: "0.75em", settingsOverride: nil),
@@ -122,6 +126,7 @@ func runGoldens() -> Int32 {
         GoldenCase(name: "time-workdays", mode: .time, query: "+3 workdays", expectedTitlePrefix: "9 December, 2026", settingsOverride: nil),
         GoldenCase(name: "time-days-until", mode: .time, query: "days until 31 december", expectedTitlePrefix: "26 days", settingsOverride: nil),
         GoldenCase(name: "time-days-until-es", mode: .time, query: "días hasta 31 diciembre", expectedTitlePrefix: "26 days", settingsOverride: nil),
+        GoldenCase(name: "time-far-future-fast", mode: .time, query: "days until 9999-01-01", expectedTitlePrefix: "2911740 days", settingsOverride: nil),
     ]
 
     for tc in cases {
@@ -144,15 +149,27 @@ func runGoldens() -> Int32 {
         assertTrue(tc.name, first.title.hasPrefix(tc.expectedTitlePrefix), "query '\(tc.query)' got title '\(first.title)', expected prefix '\(tc.expectedTitlePrefix)'")
     }
 
-    // 3. Quiet on pure arithmetic
+    // 3. Quiet on pure arithmetic & non-ASCII digit edge cases
     let pureMathCtx = EvaluationContext(now: fixedNow, timeZone: utc, locale: Locale(identifier: "en_US"), settings: Settings(), rates: rates, lexicon: lexicon)
-    for expr in ["1+1", "2 + 2", "-5", "100 * 4.5"] {
+    for expr in ["1+1", "2 + 2", "-5", "100 * 4.5", "10½ km", "5² m"] {
         let resp = QueryEvaluator.evaluate(query: expr, mode: .auto, context: pureMathCtx)
-        assertTrue("quiet-\(expr)", resp.items.isEmpty, "Expected empty items for pure math '\(expr)', got \(resp.items.count)")
+        assertTrue("quiet-\(expr)", resp.items.isEmpty, "Expected empty items for '\(expr)', got \(resp.items.count)")
+    }
+
+    // 4. Verify colliding unit queries never trigger network rate fetches
+    for unitQuery in ["10 ton to kg", "10 bar to psi"] {
+        let needs = QueryEvaluator.detectRateNeeds(
+            query: unitQuery,
+            mode: .auto,
+            lexicon: lexicon,
+            settings: Settings(),
+            locale: Locale(identifier: "en_US")
+        )
+        assertTrue("no-net-\(unitQuery)", !needs.needsFiat && !needs.needsCrypto, "Expected no network needs for '\(unitQuery)', got \(needs)")
     }
 
     if failures == 0 {
-        print("ALL \(cases.count + 5) GOLDEN CHECKS PASSED!")
+        print("ALL \(cases.count + 9) GOLDEN CHECKS PASSED!")
         return 0
     } else {
         print("\(failures) GOLDEN CHECK(S) FAILED.")

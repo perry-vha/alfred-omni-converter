@@ -311,6 +311,15 @@ public enum CurrencyData {
         "TON", "GAS", "BAR", "MIN", "ONE", "IN", "OP", "AR", "FTM"
     ]
 
+    /// Precomputed O(1) lookup from lowercased curated crypto name -> ticker.
+    public static let curatedCryptoByLowerName: [String: String] = {
+        var map: [String: String] = [:]
+        for (code, name) in curatedCryptoNames {
+            map[name.lowercased()] = code
+        }
+        return map
+    }()
+
     /// Build/test-time validation ensuring no un-allowlisted curated crypto ticker collides with
     /// a unit symbol, stop word, fiat code, or CSS unit.
     public static func validateCuratedCryptoCollisions(lexicon: Lexicon) -> [String] {

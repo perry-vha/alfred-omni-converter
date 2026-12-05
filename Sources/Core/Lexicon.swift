@@ -25,6 +25,7 @@ public struct Lexicon {
     public var currencyAliases: [String: String]    // lowercased alias -> ISO code
     public var cryptoAliases: [String: String]      // lowercased alias -> ticker
     public var currencySymbols: [String: String]    // exact symbol -> ISO/crypto code
+    public private(set) var sortedCurrencySymbols: [String]
     public var timeWords: [String: String]          // lowercased phrase -> canonical key
     public var months: [String: Int]                // lowercased month name -> 1..12
     public var pctPlus: [String]
@@ -50,6 +51,7 @@ public struct Lexicon {
         self.currencyAliases = currencyAliases
         self.cryptoAliases = cryptoAliases
         self.currencySymbols = currencySymbols
+        self.sortedCurrencySymbols = currencySymbols.keys.sorted { $0.count > $1.count }
         self.timeWords = timeWords
         self.months = months
         self.pctPlus = pctPlus
@@ -73,6 +75,7 @@ public struct Lexicon {
         }
         if let cs = file.currency_symbols {
             for (k, v) in cs { currencySymbols[k] = v.uppercased() }
+            sortedCurrencySymbols = currencySymbols.keys.sorted { $0.count > $1.count }
         }
         if let tw = file.time_words {
             for (k, v) in tw { timeWords[k.lowercased()] = v }

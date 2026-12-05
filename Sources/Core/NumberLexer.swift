@@ -1,5 +1,9 @@
 import Foundation
 
+private extension Character {
+    var isASCIIDigit: Bool { isASCII && isNumber }
+}
+
 public struct LexedNumber: Equatable {
     public var decimal: Decimal
     public var doubleValue: Double
@@ -31,13 +35,12 @@ public enum NumberLexer {
         var s = input.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return nil }
 
-        // Check optional leading currency symbol (longest match first)
+        // Check optional leading currency symbol (longest match first, pre-sorted in Lexicon)
         var prefixSymbol: String? = nil
-        let sortedSymbols = lexicon.currencySymbols.keys.sorted { $0.count > $1.count }
-        for sym in sortedSymbols {
+        for sym in lexicon.sortedCurrencySymbols {
             if s.hasPrefix(sym) {
                 let after = s.dropFirst(sym.count).trimmingCharacters(in: .whitespaces)
-                if let first = after.first, first.isNumber || first == "." || first == "-" || first == "+" {
+                if let first = after.first, first.isASCIIDigit || first == "." || first == "-" || first == "+" {
                     prefixSymbol = sym
                     s = after
                     break
@@ -52,34 +55,34 @@ public enum NumberLexer {
             s = String(s.dropFirst())
         }
 
-        guard let first = s.first, first.isNumber || first == "." || first == "," else {
+        guard let first = s.first, first.isASCIIDigit || first == "." || first == "," else {
             return nil
         }
 
-        // Scan digits + valid thousands/decimal separators
+        // Scan ASCII digits + valid thousands/decimal separators
         let chars = Array(s)
         var i = 0
         var rawNumChars: [Character] = []
 
         while i < chars.count {
             let c = chars[i]
-            if c.isNumber {
+            if c.isASCIIDigit {
                 rawNumChars.append(c)
                 i += 1
             } else if c == "." || c == "," {
-                // Only consume if followed by a digit
-                if i + 1 < chars.count && chars[i + 1].isNumber {
+                // Only consume if followed by an ASCII digit
+                if i + 1 < chars.count && chars[i + 1].isASCIIDigit {
                     rawNumChars.append(c)
                     i += 1
                 } else {
                     break
                 }
             } else if spaceSeparators.contains(c) {
-                // Space is a thousands separator ONLY if followed by exactly 3 digits
+                // Space is a thousands separator ONLY if followed by exactly 3 ASCII digits
                 // (not followed by a 4th digit) and preceded by 1..3 digits.
                 if i + 3 < chars.count
-                    && chars[i + 1].isNumber && chars[i + 2].isNumber && chars[i + 3].isNumber
-                    && (i + 4 >= chars.count || !chars[i + 4].isNumber)
+                    && chars[i + 1].isASCIIDigit && chars[i + 2].isASCIIDigit && chars[i + 3].isASCIIDigit
+                    && (i + 4 >= chars.count || !chars[i + 4].isASCIIDigit)
                     && !rawNumChars.isEmpty
                     && !rawNumChars.contains(".")
                 {

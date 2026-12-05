@@ -30,11 +30,24 @@ public enum QueryEvaluator {
             guard let parsed = parseConversion(q, lexicon: lexicon, settings: settings, locale: locale) else {
                 return (false, false)
             }
+
+            // If a valid physical unit pair matches and origin is a known collision ticker (e.g. `10 ton to kg`, `10 bar to psi`),
+            // never touch the network or currency cache.
+            if let target = parsed.target, !target.isEmpty {
+                let unitPair = UnitRegistry.shared.resolvePair(parsed.origin, target, lexicon: lexicon)
+                let originCollides = CurrencyData.collisionAllowList.contains(parsed.origin.uppercased())
+                if unitPair != nil && (originCollides || CurrencyEngine.resolve(target, lexicon: lexicon, rates: RateSnapshot(), allowAllCrypto: false) == nil) {
+                    return (false, false)
+                }
+            } else if CurrencyData.collisionAllowList.contains(parsed.origin.uppercased()) {
+                return (false, false)
+            }
+
             let emptyRates = RateSnapshot()
             let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: lexicon, rates: emptyRates, allowAllCrypto: false)
             let targCur = parsed.target.flatMap { CurrencyEngine.resolve($0, lexicon: lexicon, rates: emptyRates, allowAllCrypto: false) }
 
-            // Check if either token looks like an uppercase 3-5 char crypto ticker (e.g. `100 btc BTT`)
+            // Check if target looks like an uppercase 2-6 char crypto ticker (e.g. `100 btc BTT`)
             let targetLooksCryptoTicker = parsed.target.map { t in
                 t.count >= 2 && t.count <= 6 && t.allSatisfy({ $0.isLetter }) && UnitRegistry.shared.resolve(t, lexicon: lexicon) == nil
             } ?? false
@@ -104,8 +117,13 @@ public enum QueryEvaluator {
             if !cssItems.isEmpty { return cssItems }
 
             // 3b. Currency / Crypto (`100 usd to mxn`, `10 ton to usd`, `100 btc BTT`, `$100 to eur`)
-            if let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: false),
-               let targCur = CurrencyEngine.resolve(target, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: origCur.isCrypto || !origCur.isCrypto) {
+            // Guard: if origin is in collisionAllowList (e.g. `ton`, `bar`, `ftm`) AND both tokens form a valid
+            // physical unit pair (`10 ton to kg`, `10 bar to psi`), let physical units win!
+            let unitPair = UnitRegistry.shared.resolvePair(parsed.origin, target, lexicon: context.lexicon)
+            let originCollides = CurrencyData.collisionAllowList.contains(parsed.origin.uppercased())
+            if !(originCollides && unitPair != nil),
+               let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: false),
+               let targCur = CurrencyEngine.resolve(target, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: true) {
                 if origCur.code != targCur.code,
                    let item = CurrencyEngine.makeResultItem(amount: parsed.amount, from: origCur, to: targCur, context: context) {
                     return [item]
@@ -113,7 +131,7 @@ public enum QueryEvaluator {
             }
 
             // 3c. Physical & Data Storage Units (`100 Nm to ftlb`, `100 nm to pm`, `-25F to C`, `200 metros a km`, `10 ton to kg`)
-            if let (fromUnit, toUnit) = UnitRegistry.shared.resolvePair(parsed.origin, target, lexicon: context.lexicon) {
+            if let (fromUnit, toUnit) = unitPair {
                 if let item = UnitRegistry.shared.makeResultItem(
                     value: parsed.doubleValue,
                     from: fromUnit,

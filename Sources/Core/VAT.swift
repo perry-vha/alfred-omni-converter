@@ -37,8 +37,17 @@ public enum VATEngine {
         var ratePct = context.settings.vatPercentage
         if !num.remainder.isEmpty {
             let remClean = num.remainder.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)
-            if let overrideRate = Decimal(string: remClean, locale: Locale(identifier: "en_US_POSIX")), overrideRate >= 0 {
+            if let norm = NumberLexer.normalizeNumberString(remClean, mode: context.settings.decimalSeparator, locale: context.locale),
+               Double(norm) != nil,
+               let overrideRate = Decimal(string: norm, locale: Locale(identifier: "en_US_POSIX")),
+               overrideRate >= 0 {
                 ratePct = overrideRate
+            } else {
+                return [AlfredItem(
+                    title: "Invalid Tax / VAT Rate: \(num.remainder)",
+                    subtitle: "Example: tax 400 8.875%  or  vat 400 20%",
+                    valid: false
+                )]
             }
         }
 

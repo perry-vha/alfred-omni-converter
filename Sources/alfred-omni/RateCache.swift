@@ -2,7 +2,8 @@ import Foundation
 import Core
 import Darwin
 
-/// Manages on-disk atomic rate caches and detached non-blocking background refresh.
+/// Manages on-disk atomic rate caches, kernel-backed `flock` locking, shared cold-start deadline,
+/// and detached non-blocking background refresh (`POSIX_SPAWN_SETSID`).
 final class RateCache {
     let cacheDir: URL
     let settings: Settings
@@ -11,6 +12,7 @@ final class RateCache {
     private var fiatFile: URL { cacheDir.appendingPathComponent("rates-fiat.json") }
     private var cryptoFile: URL { cacheDir.appendingPathComponent("rates-crypto.json") }
     private var lockFile: URL { cacheDir.appendingPathComponent("refresh.lock") }
+    private var lockFD: Int32 = -1
 
     init(cacheDir: URL, settings: Settings, executablePath: String) {
         self.cacheDir = cacheDir
@@ -19,30 +21,35 @@ final class RateCache {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
+    deinit {
+        releaseLock()
+    }
+
     /// Loads cached snapshots immediately. If stale, spawns a detached background refresh.
-    /// If cold (no cache at all) and `allowSyncOnCold` is true, attempts a short 1.5s sync fetch.
+    /// On cold start (no cache), tries a bounded 1.5s shared-deadline sync fetch ONLY if no refresh holds the lock.
     func loadSnapshot(needsFiat: Bool, needsCrypto: Bool, allowSyncOnCold: Bool) -> (snapshot: RateSnapshot, pendingFetch: Bool) {
         var fiatSnap = readSnapshot(from: fiatFile)
         var cryptoSnap = readSnapshot(from: cryptoFile)
 
-        let now = Date()
-        let fiatStale = fiatSnap == nil || now.timeIntervalSince(fiatSnap!.updatedAt) > settings.currencyCacheHours * 3600
-        let cryptoStale = cryptoSnap == nil || now.timeIntervalSince(cryptoSnap!.updatedAt) > settings.cryptoCacheHours * 3600
-
         let coldFiat = needsFiat && fiatSnap == nil
         let coldCrypto = needsCrypto && cryptoSnap == nil
 
-        if (coldFiat || coldCrypto) && allowSyncOnCold {
-            // Short 1.5s synchronous fetch on cold start so first use works immediately
-            if coldFiat, let fetched = fetchFiatSync(timeout: 1.5) {
+        if (coldFiat || coldCrypto) && allowSyncOnCold && !isRefreshLocked() {
+            let deadline = Date().addingTimeInterval(1.5)
+            if coldFiat, let fetched = fetchFiatSync(deadline: deadline) {
                 writeSnapshotAtomically(fetched, to: fiatFile)
                 fiatSnap = fetched
             }
-            if coldCrypto, let fetched = fetchCryptoSync(timeout: 1.5) {
+            if coldCrypto, let fetched = fetchCryptoSync(deadline: deadline) {
                 writeSnapshotAtomically(fetched, to: cryptoFile)
                 cryptoSnap = fetched
             }
         }
+
+        // Recompute staleness AFTER the sync fetch so a successful sync doesn't trigger a redundant refresh
+        let now = Date()
+        let fiatStale = fiatSnap == nil || now.timeIntervalSince(fiatSnap!.updatedAt) > settings.currencyCacheHours * 3600
+        let cryptoStale = cryptoSnap == nil || now.timeIntervalSince(cryptoSnap!.updatedAt) > settings.cryptoCacheHours * 3600
 
         let stillCold = (needsFiat && fiatSnap == nil) || (needsCrypto && cryptoSnap == nil)
         let shouldBackgroundRefresh = (needsFiat && fiatStale) || (needsCrypto && cryptoStale) || stillCold
@@ -64,13 +71,13 @@ final class RateCache {
         let existingCrypto = readSnapshot(from: cryptoFile)
 
         if existingFiat == nil || now.timeIntervalSince(existingFiat!.updatedAt) > settings.currencyCacheHours * 3600 {
-            if let fetched = fetchFiatSync(timeout: 8.0) {
+            if let fetched = fetchFiatSync(deadline: Date().addingTimeInterval(10.0)) {
                 writeSnapshotAtomically(fetched, to: fiatFile)
             }
         }
 
         if existingCrypto == nil || now.timeIntervalSince(existingCrypto!.updatedAt) > settings.cryptoCacheHours * 3600 {
-            if let fetched = fetchCryptoSync(timeout: 8.0) {
+            if let fetched = fetchCryptoSync(deadline: Date().addingTimeInterval(12.0)) {
                 writeSnapshotAtomically(fetched, to: cryptoFile)
             }
         }
@@ -79,21 +86,29 @@ final class RateCache {
     func clearAll() {
         try? FileManager.default.removeItem(at: fiatFile)
         try? FileManager.default.removeItem(at: cryptoFile)
-        try? FileManager.default.removeItem(at: lockFile)
     }
 
-    // MARK: - Network Fetchers
+    // MARK: - Network Fetchers (shared deadline + clean Decimal conversion)
 
-    private func fetchFiatSync(timeout: TimeInterval) -> RateSourceSnapshot? {
+    private func cleanDecimal(from anyVal: Any) -> Decimal? {
+        if let s = anyVal as? String {
+            return Decimal(string: s, locale: Locale(identifier: "en_US_POSIX"))
+        }
+        if let n = anyVal as? NSNumber {
+            // Shortest round-trip double string eliminates binary float noise like 0.92000000000000003
+            return Decimal(string: "\(n.doubleValue)", locale: Locale(identifier: "en_US_POSIX"))
+        }
+        return nil
+    }
+
+    private func fetchFiatSync(deadline: Date) -> RateSourceSnapshot? {
         // Primary: open.er-api.com (166+ fiat currencies, keyless)
-        if let data = httpGet(urlString: "https://open.er-api.com/v6/latest/USD", timeout: timeout),
+        if let data = httpGet(urlString: "https://open.er-api.com/v6/latest/USD", deadline: deadline),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let rawRates = json["rates"] as? [String: Any] {
             var rates: [String: Decimal] = [:]
             for (k, v) in rawRates {
-                if let n = v as? NSNumber {
-                    rates[k.uppercased()] = n.decimalValue
-                } else if let s = v as? String, let d = Decimal(string: s, locale: Locale(identifier: "en_US_POSIX")) {
+                if let d = cleanDecimal(from: v), d > 0 {
                     rates[k.uppercased()] = d
                 }
             }
@@ -103,15 +118,15 @@ final class RateCache {
         }
 
         // Fallback: fawazahmed0 currency-api
-        return fetchFawazahmed0(timeout: timeout, fiatOnly: true)
+        return fetchFawazahmed0(deadline: deadline, fiatOnly: true)
     }
 
-    private func fetchCryptoSync(timeout: TimeInterval) -> RateSourceSnapshot? {
+    private func fetchCryptoSync(deadline: Date) -> RateSourceSnapshot? {
         var mergedRates: [String: Decimal] = [:]
         var sourceLabel = "Coinbase"
 
-        // Primary keyless live source: Coinbase v2 exchange-rates (returns 1 USD = X COIN as JSON strings!)
-        if let data = httpGet(urlString: "https://api.coinbase.com/v2/exchange-rates?currency=USD", timeout: timeout),
+        // Primary keyless live source: Coinbase v2 exchange-rates (returns 1 USD = X COIN as JSON strings)
+        if let data = httpGet(urlString: "https://api.coinbase.com/v2/exchange-rates?currency=USD", deadline: deadline),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let dataObj = json["data"] as? [String: Any],
            let rawRates = dataObj["rates"] as? [String: String] {
@@ -124,16 +139,18 @@ final class RateCache {
             }
         }
 
+        let hadCoinbase = !mergedRates.isEmpty
+
         // Optional CoinMarketCap API key for 5,000+ long-tail coins (e.g. BTT)
         if let cmcKey = settings.coinMarketCapAPIKey, !cmcKey.isEmpty {
-            if let cmcRates = fetchCoinMarketCapSync(apiKey: cmcKey, timeout: timeout) {
+            if let cmcRates = fetchCoinMarketCapSync(apiKey: cmcKey, deadline: deadline) {
                 for (code, rate) in cmcRates {
                     if CurrencyData.fiatNames[code] != nil { continue }
                     if mergedRates[code] == nil {
                         mergedRates[code] = rate
                     }
                 }
-                sourceLabel = mergedRates.isEmpty ? "CoinMarketCap" : "Coinbase+CMC"
+                sourceLabel = hadCoinbase ? "Coinbase+CMC" : "CoinMarketCap"
             }
         }
 
@@ -142,12 +159,12 @@ final class RateCache {
         }
 
         // Fallback: fawazahmed0 currency-api (jsDelivr CDN + pages.dev mirror)
-        return fetchFawazahmed0(timeout: timeout, fiatOnly: false)
+        return fetchFawazahmed0(deadline: deadline, fiatOnly: false)
     }
 
-    private func fetchCoinMarketCapSync(apiKey: String, timeout: TimeInterval) -> [String: Decimal]? {
+    private func fetchCoinMarketCapSync(apiKey: String, deadline: Date) -> [String: Decimal]? {
         let urlStr = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest?limit=5000&convert=USD"
-        guard let data = httpGet(urlString: urlStr, timeout: timeout, headers: ["X-CMC_PRO_API_KEY": apiKey]),
+        guard let data = httpGet(urlString: urlStr, deadline: deadline, headers: ["X-CMC_PRO_API_KEY": apiKey]),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = json["data"] as? [[String: Any]] else {
             return nil
@@ -157,26 +174,24 @@ final class RateCache {
             guard let sym = entry["symbol"] as? String,
                   let quote = entry["quote"] as? [String: Any],
                   let usd = quote["USD"] as? [String: Any],
-                  let priceNum = usd["price"] as? NSNumber else { continue }
-            let price = priceNum.decimalValue
-            if price > 0 {
-                // Convert USD-per-coin to coin-per-USD (1 USD = 1/price COIN)
-                let code = sym.uppercased()
-                if rates[code] == nil {
-                    rates[code] = Decimal(1) / price
-                }
+                  let priceAny = usd["price"],
+                  let price = cleanDecimal(from: priceAny),
+                  price > 0 else { continue }
+            let code = sym.uppercased()
+            if rates[code] == nil {
+                rates[code] = Decimal(1) / price
             }
         }
         return rates.isEmpty ? nil : rates
     }
 
-    private func fetchFawazahmed0(timeout: TimeInterval, fiatOnly: Bool) -> RateSourceSnapshot? {
+    private func fetchFawazahmed0(deadline: Date, fiatOnly: Bool) -> RateSourceSnapshot? {
         let urls = [
             "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
             "https://latest.currency-api.pages.dev/v1/currencies/usd.json"
         ]
         for u in urls {
-            guard let data = httpGet(urlString: u, timeout: timeout),
+            guard let data = httpGet(urlString: u, deadline: deadline),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let usdMap = json["usd"] as? [String: Any] else { continue }
             var rates: [String: Decimal] = [:]
@@ -185,8 +200,8 @@ final class RateCache {
                 let isFiat = CurrencyData.fiatNames[code] != nil
                 if fiatOnly && !isFiat { continue }
                 if !fiatOnly && isFiat { continue }
-                if let n = v as? NSNumber, n.decimalValue > 0 {
-                    rates[code] = n.decimalValue
+                if let d = cleanDecimal(from: v), d > 0 {
+                    rates[code] = d
                 }
             }
             if !rates.isEmpty {
@@ -196,9 +211,11 @@ final class RateCache {
         return nil
     }
 
-    private func httpGet(urlString: String, timeout: TimeInterval, headers: [String: String] = [:]) -> Data? {
-        guard let url = URL(string: urlString) else { return nil }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+    private func httpGet(urlString: String, deadline: Date, headers: [String: String] = [:]) -> Data? {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining >= 0.1, let url = URL(string: urlString) else { return nil }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: remaining)
         req.setValue("alfred-omni-converter/1.0", forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
@@ -207,8 +224,8 @@ final class RateCache {
         let sem = DispatchSemaphore(value: 0)
         var resultData: Data? = nil
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
+        config.timeoutIntervalForRequest = remaining
+        config.timeoutIntervalForResource = remaining
         let session = URLSession(configuration: config)
 
         let task = session.dataTask(with: req) { data, response, _ in
@@ -218,12 +235,12 @@ final class RateCache {
             sem.signal()
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + timeout + 0.2)
+        _ = sem.wait(timeout: .now() + remaining + 0.05)
         session.invalidateAndCancel()
         return resultData
     }
 
-    // MARK: - Atomic Disk I/O & Detached Spawn
+    // MARK: - Atomic Disk I/O, Kernel flock & Detached Spawn
 
     private func readSnapshot(from url: URL) -> RateSourceSnapshot? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -235,36 +252,47 @@ final class RateCache {
         let tmp = url.appendingPathExtension("tmp.\(ProcessInfo.processInfo.processIdentifier)")
         do {
             try data.write(to: tmp, options: [])
-            _ = rename(tmp.path, url.path)
+            if rename(tmp.path, url.path) != 0 {
+                unlink(tmp.path)
+            }
         } catch {
-            try? FileManager.default.removeItem(at: tmp)
+            unlink(tmp.path)
         }
     }
 
     private func acquireLock() -> Bool {
-        // Expire stale lock older than 60s
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: lockFile.path),
-           let modDate = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modDate) > 60 {
-            try? FileManager.default.removeItem(at: lockFile)
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
         }
-        let fd = open(lockFile.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-        if fd < 0 { return false }
-        close(fd)
+        lockFD = fd
         return true
     }
 
     private func releaseLock() {
-        try? FileManager.default.removeItem(at: lockFile)
+        if lockFD >= 0 {
+            flock(lockFD, LOCK_UN)
+            close(lockFD)
+            lockFD = -1
+        }
+    }
+
+    /// Probes whether another process currently holds the kernel flock.
+    private func isRefreshLocked() -> Bool {
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        let locked = (flock(fd, LOCK_EX | LOCK_NB) != 0)
+        if !locked {
+            flock(fd, LOCK_UN)
+        }
+        close(fd)
+        return locked
     }
 
     private func spawnDetachedRefresh() {
-        // Skip spawning if a fresh lock is already held
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: lockFile.path),
-           let modDate = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modDate) <= 60 {
-            return
-        }
+        if isRefreshLocked() { return }
 
         var attr: posix_spawnattr_t? = nil
         posix_spawnattr_init(&attr)
@@ -287,6 +315,9 @@ final class RateCache {
         }
 
         var pid: pid_t = 0
-        _ = posix_spawn(&pid, executablePath, &fileActions, &attr, &cArgs, environ)
+        let rc = posix_spawn(&pid, executablePath, &fileActions, &attr, &cArgs, environ)
+        if rc != 0 {
+            fputs("[alfred-omni] posix_spawn --refresh failed (errno \(rc)) for \(executablePath)\n", stderr)
+        }
     }
 }

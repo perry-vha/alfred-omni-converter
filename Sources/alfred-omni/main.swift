@@ -5,7 +5,8 @@ func main() {
     let args = Array(CommandLine.arguments.dropFirst())
     let env = ProcessInfo.processInfo.environment
     let settings = Settings.fromEnvironment(env)
-    let executablePath = CommandLine.arguments[0]
+    let executablePath = Bundle.main.executablePath
+        ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
 
     // Resolve cache & data directories (creating them on demand if missing)
     let cacheDir: URL

@@ -48,7 +48,7 @@ public enum TimeEngine {
         for (phrase, canonical) in context.lexicon.timeWords where canonical == "days_until" {
             if lower.hasPrefix(phrase) {
                 let datePart = String(q.dropFirst(phrase.count)).trimmingCharacters(in: .whitespaces)
-                if let targetDate = parseAbsoluteDate(datePart, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: true) {
+                if let targetDate = parseAbsoluteDate(datePart, calendar: cal, now: context.now, lexicon: context.lexicon, locale: context.locale, preferFuture: true) {
                     return diffItems(from: startOfDay(context.now, cal: cal), to: startOfDay(targetDate, cal: cal), cal: cal, context: context)
                 }
             }
@@ -63,14 +63,14 @@ public enum TimeEngine {
         if let dashRange = q.range(of: " - ") {
             let lhs = String(q[..<dashRange.lowerBound]).trimmingCharacters(in: .whitespaces)
             let rhs = String(q[dashRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if let d1 = parseAbsoluteDate(lhs, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false),
-               let d2 = parseAbsoluteDate(rhs, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false) {
+            if let d1 = parseAbsoluteDate(lhs, calendar: cal, now: context.now, lexicon: context.lexicon, locale: context.locale, preferFuture: false),
+               let d2 = parseAbsoluteDate(rhs, calendar: cal, now: context.now, lexicon: context.lexicon, locale: context.locale, preferFuture: false) {
                 return diffItems(from: d1, to: d2, cal: cal, context: context)
             }
         }
 
         // 6. Single absolute date info (`31 December, 2026 18:00:00`, `2026-12-31`)
-        if let parsed = parseAbsoluteDate(q, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false) {
+        if let parsed = parseAbsoluteDate(q, calendar: cal, now: context.now, lexicon: context.lexicon, locale: context.locale, preferFuture: false) {
             return formatDateItems(parsed, label: "Parsed Date", context: context)
         }
 
@@ -175,11 +175,39 @@ public enum TimeEngine {
 
     // MARK: - Absolute Date Parsing (Localized Lexicon + NSDataDetector)
 
+    private static let cachedDataDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.date.rawValue
+    )
+
+    private static var dateFormatterCache: [String: DateFormatter] = [:]
+
+    private static func cachedDateFormatter(format: String, timeZone: TimeZone, locale: Locale) -> DateFormatter {
+        let key = "\(format)|\(timeZone.identifier)|\(locale.identifier)"
+        if let existing = dateFormatterCache[key] { return existing }
+        let df = DateFormatter()
+        df.timeZone = timeZone
+        df.locale = locale
+        df.dateFormat = format
+        dateFormatterCache[key] = df
+        return df
+    }
+
+    private static func prefersMonthFirst(locale: Locale) -> Bool {
+        guard let template = DateFormatter.dateFormat(fromTemplate: "yMd", options: 0, locale: locale) else {
+            return true
+        }
+        let mIdx = template.firstIndex(of: "M")
+        let dIdx = template.firstIndex(of: "d")
+        if let m = mIdx, let d = dIdx { return m < d }
+        return true
+    }
+
     private static func parseAbsoluteDate(
         _ raw: String,
         calendar: Calendar,
         now: Date,
         lexicon: Lexicon,
+        locale: Locale,
         preferFuture: Bool
     ) -> Date? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,27 +245,25 @@ public enum TimeEngine {
             }
         }
 
-        // 2. Try common explicit numeric formats (ISO, DMY, MDY)
+        // 2. Try explicit numeric formats (ISO first, then MDY/DMY ordered by user's locale)
+        let mdyFormats = ["MM/dd/yyyy HH:mm:ss", "MM/dd/yyyy", "MM-dd-yyyy"]
+        let dmyFormats = ["dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy", "dd-MM-yyyy"]
+        let orderedRegional = prefersMonthFirst(locale: locale) ? (mdyFormats + dmyFormats) : (dmyFormats + mdyFormats)
         let explicitFormats = [
-            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd",
-            "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy",
-            "MM/dd/yyyy HH:mm:ss", "MM/dd/yyyy",
-            "dd-MM-yyyy", "MM-dd-yyyy",
+            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"
+        ] + orderedRegional + [
             "d MMMM yyyy HH:mm:ss", "d MMMM yyyy"
         ]
+        let posix = Locale(identifier: "en_US_POSIX")
         for f in explicitFormats {
-            let df = DateFormatter()
-            df.calendar = calendar
-            df.timeZone = calendar.timeZone
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = f
+            let df = cachedDateFormatter(format: f, timeZone: calendar.timeZone, locale: posix)
             if let d = df.date(from: s) {
                 return d
             }
         }
 
-        // 3. Fallback to Apple's NSDataDetector(.date) for natural English dates
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue) {
+        // 3. Fallback to cached NSDataDetector(.date) for natural English dates
+        if let detector = cachedDataDetector {
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
             if let match = detector.firstMatch(in: s, options: [], range: range), let d = match.date {
                 return d
@@ -260,10 +286,11 @@ public enum TimeEngine {
         let totalDays = comps.day ?? 0
         let totalHours = Int(round(later.timeIntervalSince(earlier) / 3600.0))
 
-        // Count workdays between earlier and later
-        var workdays = 0
-        var cur = earlier
-        for _ in 0..<totalDays {
+        // O(1) arithmetic workday count: full weeks * 5 + at most 6 leftover days
+        let fullWeeks = totalDays / 7
+        var workdays = fullWeeks * 5
+        var cur = cal.date(byAdding: .day, value: fullWeeks * 7, to: earlier) ?? earlier
+        for _ in 0..<(totalDays % 7) {
             if let next = cal.date(byAdding: .day, value: 1, to: cur) {
                 cur = next
                 let wd = cal.component(.weekday, from: cur)
@@ -307,10 +334,7 @@ public enum TimeEngine {
         let tzName = context.timeZone.identifier
 
         for (idx, pattern) in context.settings.dateFormats.enumerated() {
-            let df = DateFormatter()
-            df.timeZone = context.timeZone
-            df.locale = context.locale
-            df.dateFormat = pattern
+            let df = cachedDateFormatter(format: pattern, timeZone: context.timeZone, locale: context.locale)
             let formatted = df.string(from: date)
             items.append(AlfredItem(
                 uid: "time-fmt-\(idx)",
