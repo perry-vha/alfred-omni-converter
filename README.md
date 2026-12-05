@@ -2,29 +2,30 @@
   <img src="Resources/icon.png" width="128" height="128" alt="Omni Converter Icon" />
 </p>
 
-<h1 align="center">Omni Converter for Alfred 5</h1>
+<h1 align="center">Omni Converter for Alfred 5 &amp; 6</h1>
 
 <p align="center">
-  <strong>A fast, zero-dependency Swift drop-in replacement for Calculate Anything, Unit Converter, and Currency Converter — unified into one Alfred 5 workflow.</strong>
+  <strong>A fast, zero-dependency, zero-shell Swift drop-in replacement for Calculate Anything, Unit Converter, and Currency Converter — unified into one Alfred workflow.</strong>
 </p>
 
 ---
 
 ## Highlights
 
-- **Zero runtime dependencies** — pure compiled Swift binary (no Homebrew PHP, Python, or Node required).
+- **Zero runtime dependencies & zero shell overhead** — pure compiled Swift binary invoked directly via Alfred's External Script (`type: 8`) triggers (no `zsh` spawn, no Homebrew PHP, Python, or Node required).
 - **Keywordless natural language** — just open Alfred and type `100 usd to eur`, `$100 to btc`, `50km to mi`, `120 + 30%`, `100 + tax`, or `12px to em`. Quiet on plain math (`2 + 2`, `-5`) so Alfred's built-in calculator stays unobstructed.
 - **Live keyless fiat + crypto** — 166+ fiat currencies (with flag icons) and hundreds of live cryptocurrencies out of the box with no API keys, plus optional CoinMarketCap support for 5,000+ long-tail coins.
 - **Full scientific & everyday units** — every Apple `Foundation.Dimension` unit (length, mass, area, volume/cooking, temperature, speed, pressure, energy, power, frequency, angle, electrical, data storage) plus extended durations (`day`, `week`, `month`, `year`), `fps`, `Nm`, `ftlb`, `MJ`, `Wh`, `MWh`, `MeV`, `ukt`, `hL`, and `h`.
 - **Interactive discovery** — `conv` and `cur` browsing with popular-first ordering, implicit `1` (`conv km to mi`, `cur btc usd`), Universal Actions, and Hotkey support.
-- **Fast & non-blocking** — ~16 ms median latency per keystroke; stale exchange rates refresh in a detached background session (`POSIX_SPAWN_SETSID` + kernel `flock`) so Alfred never stalls.
+- **Fast & non-blocking** — ~15 ms median latency per keystroke (~9 ms on pure math early-out); stale exchange rates refresh in a detached background session (`POSIX_SPAWN_SETSID` + kernel `flock`) so Alfred never stalls.
+- **Alfred 5 & 6 ready** — full support for Alfred 5 & 6 Workflow Configuration, Light/Dark mode canvas & icons, Universal Actions, Hotkeys, and `⌘L` Large Type.
 
 ---
 
 ## Installation
 
 1. Download **`OmniConverter.alfredworkflow`** from the [latest GitHub Release](https://github.com/perry-vha/alfred-omni-converter/releases/latest) (or build from source below).
-2. Double-click `OmniConverter.alfredworkflow` to import it into **Alfred 5**.
+2. Double-click `OmniConverter.alfredworkflow` to import it into **Alfred 5 or Alfred 6** (requires macOS 12+).
 3. **Gatekeeper note (for ad-hoc signed GitHub builds):** If macOS blocks the `alfred-omni` binary on first run after downloading through a browser, clear the quarantine attribute on your installed workflow folder (open it via right-click → *Open in Finder* in Alfred Preferences) and run:
    ```zsh
    xattr -dr com.apple.quarantine "/path/to/OmniConverter.workflow"
@@ -114,14 +115,14 @@ Open **Alfred Preferences → Workflows → Omni Converter → Configure Workflo
 
 ## Performance
 
-Measured on Apple Silicon (macOS, Swift release build, 30 consecutive subprocess invocations per query):
+Measured on Apple Silicon (macOS, Swift release build, 30 consecutive invocations from an unzipped `.alfredworkflow` bundle) comparing direct zero-shell External Script triggers (`type: 8`) vs `/bin/zsh` wrappers (`type: 11`):
 
-| Query | Median | p95 |
+| Query | With `zsh` (med / p95) | Zero-shell `type: 8` (med / p95) |
 | :--- | ---: | ---: |
-| `100 Nm to ftlb` (keywordless unit) | 15.4 ms | 17.4 ms |
-| `conv 5` (all 180+ units formatted) | 16.0 ms | 16.7 ms |
-| `1password` (keywordless non-match) | 15.2 ms | 18.4 ms |
-| `1+1` (pure arithmetic early-out) | 10.7 ms | 11.7 ms |
+| `100 Nm to ftlb` (keywordless unit) | 22.3 ms / 23.5 ms | **15.4 ms / 16.5 ms** |
+| `conv 5` (all 180+ units formatted) | 22.7 ms / 23.9 ms | **15.8 ms / 17.1 ms** |
+| `1password` (keywordless non-match) | 21.5 ms / 22.2 ms | **14.8 ms / 15.4 ms** |
+| `1+1` (pure arithmetic early-out) | 15.7 ms / 16.1 ms | **9.4 ms / 10.5 ms** |
 
 ---
 

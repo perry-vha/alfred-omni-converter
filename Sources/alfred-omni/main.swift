@@ -1,12 +1,47 @@
 import Foundation
 import Core
 
+/// Maps zero-shell External Script symlink basenames (`triggers/<name>` -> `../alfred-omni`)
+/// to their (mode, prefix) so Alfred executes the Swift binary directly without spawning zsh.
+private func dispatchFromInvokedName(_ name: String) -> (mode: QueryMode, prefix: String)? {
+    switch name {
+    case "p_0": return (.auto, "0")
+    case "p_1": return (.auto, "1")
+    case "p_2": return (.auto, "2")
+    case "p_3": return (.auto, "3")
+    case "p_4": return (.auto, "4")
+    case "p_5": return (.auto, "5")
+    case "p_6": return (.auto, "6")
+    case "p_7": return (.auto, "7")
+    case "p_8": return (.auto, "8")
+    case "p_9": return (.auto, "9")
+    case "p_dot": return (.auto, ".")
+    case "p_minus": return (.auto, "-")
+    case "p_usd": return (.auto, "$")
+    case "p_eur": return (.auto, "€")
+    case "p_gbp": return (.auto, "£")
+    case "p_jpy": return (.auto, "¥")
+    case "mode_auto": return (.auto, "")
+    case "mode_units": return (.units, "")
+    case "mode_currency": return (.currency, "")
+    case "mode_time": return (.time, "")
+    case "mode_vat": return (.vat, "")
+    case "mode_status": return (.status, "")
+    default: return nil
+    }
+}
+
 func main() {
     let args = Array(CommandLine.arguments.dropFirst())
     let env = ProcessInfo.processInfo.environment
     let settings = Settings.fromEnvironment(env)
-    let executablePath = Bundle.main.executablePath
-        ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+
+    // Keep raw invoked basename (before resolving symlink) for zero-shell trigger dispatch,
+    // and resolve symlinks to locate the real binary (for posix_spawn --refresh) and `./lexicon`.
+    let rawArg0URL = URL(fileURLWithPath: CommandLine.arguments[0])
+    let invokedName = rawArg0URL.lastPathComponent
+    let realExecURL = rawArg0URL.resolvingSymlinksInPath()
+    let executablePath = realExecURL.path
 
     // Resolve cache & data directories (creating them on demand if missing)
     let cacheDir: URL
@@ -23,6 +58,20 @@ func main() {
 
     let rateCache = RateCache(cacheDir: cacheDir, settings: settings, executablePath: executablePath)
 
+    // Zero-shell `omni` action trigger (`triggers/mode_omni_action`)
+    if invokedName == "mode_omni_action" {
+        switch args.first {
+        case "refresh":
+            print(rateCache.forceRefreshNow())
+        case "clear":
+            rateCache.clearAll()
+            print("Exchange rate cache cleared.")
+        default:
+            break
+        }
+        return
+    }
+
     // Special CLI subcommands
     if args.first == "--refresh" {
         rateCache.performBackgroundRefresh()
@@ -38,9 +87,14 @@ func main() {
         return
     }
 
-    // Parse CLI flags: [--mode auto|units|currency|time|vat|status] [--prefix <str>] <query>
+    // Default mode/prefix from symlink basename (zero-shell path), overridable by explicit CLI flags.
     var mode: QueryMode = .auto
     var prefix = ""
+    if let dispatched = dispatchFromInvokedName(invokedName) {
+        mode = dispatched.mode
+        prefix = dispatched.prefix
+    }
+
     var queryParts: [String] = []
     var i = 0
     while i < args.count {
@@ -68,9 +122,8 @@ func main() {
         }
     }
 
-    // Locate bundled lexicon directory next to the executable (`./lexicon`)
-    let execURL = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath()
-    let bundledLexiconDir = execURL.deletingLastPathComponent().appendingPathComponent("lexicon", isDirectory: true)
+    // Locate bundled lexicon directory next to the real executable (`./lexicon`)
+    let bundledLexiconDir = realExecURL.deletingLastPathComponent().appendingPathComponent("lexicon", isDirectory: true)
     let userAliasesURL = dataDir?.appendingPathComponent("aliases.json")
     let lexicon = Lexicon.load(
         bundledDir: FileManager.default.fileExists(atPath: bundledLexiconDir.path) ? bundledLexiconDir : nil,

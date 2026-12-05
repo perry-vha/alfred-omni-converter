@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates Alfred 5 info.plist for Omni Converter with zero drift across all 16 prefix triggers."""
+"""Generates Alfred 5 & 6 info.plist for Omni Converter using zero-shell External Scripts (type 8)."""
 
 import plistlib
 import sys
@@ -16,7 +16,7 @@ def uid(name: str) -> str:
 def make_script_filter(
     obj_uid: str,
     keyword: str,
-    script: str,
+    scriptfile: str,
     title: str = "",
     subtext: str = "",
     withspace: bool = False,
@@ -31,20 +31,20 @@ def make_script_filter(
             "argumenttreatemptyqueryasnil": False,
             "argumenttrimmode": 0,
             "argumenttype": argumenttype,
-            "escaping": 102,
+            "escaping": 0,
             "keyword": keyword,
             "queuedelaycustom": 3,
             "queuedelayimmediatelyinitially": True,
             "queuedelaymode": 0,
             "queuemode": queuemode,
             "runningsubtext": runningsubtext,
-            "script": script,
+            "script": "",
             "scriptargtype": 1,
-            "scriptfile": "",
+            "scriptfile": scriptfile,
             "skipuniversalaction": True,
             "subtext": subtext,
             "title": title,
-            "type": 11,  # /bin/zsh
+            "type": 8,  # External Script (zero shell spawn)
             "withspace": withspace,
         },
         "type": "alfred.workflow.input.scriptfilter",
@@ -77,37 +77,44 @@ def build_plist(webaddress: str = "") -> dict:
             }
         ]
 
-    # 1. 16 keywordless prefix triggers (0-9, ., -, $, €, £, ¥)
+    # 1. 16 keywordless prefix triggers (0-9, ., -, $, €, £, ¥) -> zero-shell symlinks in triggers/
     prefixes = [
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-        ".", "-", "$", "€", "£", "¥",
+        ("0", "p_0"), ("1", "p_1"), ("2", "p_2"), ("3", "p_3"), ("4", "p_4"),
+        ("5", "p_5"), ("6", "p_6"), ("7", "p_7"), ("8", "p_8"), ("9", "p_9"),
+        (".", "p_dot"), ("-", "p_minus"),
+        ("$", "p_usd"), ("€", "p_eur"), ("£", "p_gbp"), ("¥", "p_jpy"),
     ]
-    for idx, ch in enumerate(prefixes):
+    for idx, (ch, link_name) in enumerate(prefixes):
         u = uid(f"prefix-{ch}")
-        safe_prefix = ch.replace("'", "'\\''")
-        script = f'./alfred-omni --mode auto --prefix \'{safe_prefix}\' "$1"'
-        objects.append(make_script_filter(u, keyword=ch, script=script, withspace=False, argumenttype=1))
+        objects.append(
+            make_script_filter(
+                u,
+                keyword=ch,
+                scriptfile=f"triggers/{link_name}",
+                withspace=False,
+                argumenttype=1,
+            )
+        )
         connect_to_output(u)
         col = 0 if idx < 10 else 1
         row = idx if idx < 10 else idx - 10
         uidata[u] = {"xpos": float(60 + col * 180), "ypos": float(40 + row * 110)}
 
-    # 2. Dedicated keyword triggers (conv, cur, time, vat, tax)
+    # 2. Dedicated keyword triggers (conv, cur, time, vat, tax) -> zero-shell symlinks in triggers/
     keyword_modes = [
-        ("conv", "{var:conv_keyword}", "units", "Unit Converter", "Convert units of measurement (e.g. conv 42 km to mi)", "Converting…"),
-        ("cur", "{var:cur_keyword}", "currency", "Currency & Crypto Converter", "Convert fiat & crypto (e.g. cur 100 usd to btc)", "Getting exchange rates…"),
-        ("time", "{var:time_keyword}", "time", "Calculate Time", "Timestamps, relative dates, workdays, countdowns", "Calculating time…"),
-        ("vat", "{var:vat_keyword}", "vat", "Calculate VAT / Tax", "Enter amount (e.g. vat 400 or vat 100 8.875%)", "Calculating VAT / Tax…"),
-        ("tax", "{var:tax_keyword}", "vat", "Calculate Tax / VAT", "Enter amount (e.g. tax 400 or tax 100 8.875%)", "Calculating Tax / VAT…"),
+        ("conv", "{var:conv_keyword}", "triggers/mode_units", "Unit Converter", "Convert units of measurement (e.g. conv 42 km to mi)", "Converting…"),
+        ("cur", "{var:cur_keyword}", "triggers/mode_currency", "Currency & Crypto Converter", "Convert fiat & crypto (e.g. cur 100 usd to btc)", "Getting exchange rates…"),
+        ("time", "{var:time_keyword}", "triggers/mode_time", "Calculate Time", "Timestamps, relative dates, workdays, countdowns", "Calculating time…"),
+        ("vat", "{var:vat_keyword}", "triggers/mode_vat", "Calculate VAT / Tax", "Enter amount (e.g. vat 400 or vat 100 8.875%)", "Calculating VAT / Tax…"),
+        ("tax", "{var:tax_keyword}", "triggers/mode_vat", "Calculate Tax / VAT", "Enter amount (e.g. tax 400 or tax 100 8.875%)", "Calculating Tax / VAT…"),
     ]
-    for idx, (key_id, kw_var, mode, title, subtext, running) in enumerate(keyword_modes):
+    for idx, (key_id, kw_var, scriptfile, title, subtext, running) in enumerate(keyword_modes):
         u = uid(f"kw-{key_id}")
-        script = f'./alfred-omni --mode {mode} "$1"'
         objects.append(
             make_script_filter(
                 u,
                 keyword=kw_var,
-                script=script,
+                scriptfile=scriptfile,
                 title=title,
                 subtext=subtext,
                 withspace=True,
@@ -150,7 +157,7 @@ def build_plist(webaddress: str = "") -> dict:
         make_script_filter(
             ua_sf_uid,
             keyword="",
-            script='./alfred-omni --mode auto "$1"',
+            scriptfile="triggers/mode_auto",
             title="Omni Converter",
             subtext="Convert units, currency, crypto, %, tax/VAT, CSS, time",
             withspace=True,
@@ -189,12 +196,12 @@ def build_plist(webaddress: str = "") -> dict:
     uidata[json_cfg_uid] = {"xpos": 520.0, "ypos": 500.0}
     uidata[clipboard_uid] = {"xpos": 680.0, "ypos": 485.0}
 
-    # 5. Discoverable `omni` utility menu (rate status, refresh now, clear cache, alias count)
+    # 5. Discoverable `omni` utility menu (zero-shell External Script + zero-shell action)
     objects.append(
         make_script_filter(
             omni_sf_uid,
             keyword="omni",
-            script='./alfred-omni --mode status "$1"',
+            scriptfile="triggers/mode_status",
             title="Omni Converter Utility",
             subtext="Rate status, refresh exchange rates, clear cache, alias summary",
             withspace=False,
@@ -205,11 +212,11 @@ def build_plist(webaddress: str = "") -> dict:
     objects.append({
         "config": {
             "concurrently": False,
-            "escaping": 102,
-            "script": 'if [[ "$1" == "refresh" ]]; then ./alfred-omni --force-refresh; elif [[ "$1" == "clear" ]]; then ./alfred-omni --clear-cache; fi',
+            "escaping": 0,
+            "script": "",
             "scriptargtype": 1,
-            "scriptfile": "",
-            "type": 11,
+            "scriptfile": "triggers/mode_omni_action",
+            "type": 8,  # External Script (zero shell spawn)
         },
         "type": "alfred.workflow.action.script",
         "uid": omni_action_uid,
@@ -233,7 +240,7 @@ def build_plist(webaddress: str = "") -> dict:
     uidata[omni_action_uid] = {"xpos": 240.0, "ypos": 1580.0}
     uidata[omni_notif_uid] = {"xpos": 420.0, "ypos": 1580.0}
 
-    # 6. Alfred 5 Workflow Configuration Panel (22 fields, 3 clean groups: Everyday -> Keywords -> Advanced)
+    # 6. Alfred 5 & 6 Workflow Configuration Panel (22 fields, 3 clean groups: Everyday -> Keywords -> Advanced)
     userconfig = [
         # --- Everyday (11 fields) ---
         {
@@ -414,9 +421,9 @@ def build_plist(webaddress: str = "") -> dict:
         },
     ]
 
-    readme = """## Omni Converter
+    readme = """## Omni Converter (Alfred 5 & 6)
 
-Zero-dependency Swift Alfred 5 workflow unifying **Calculate Anything**, **Unit Converter**, and **Currency Converter**.
+Zero-dependency, zero-shell Swift workflow unifying **Calculate Anything**, **Unit Converter**, and **Currency Converter**.
 
 ### Keywordless Natural Language (just start typing!)
 - **Fiat & Crypto:** `100 usd to eur`, `$100 to mxn`, `100 us dollars in mexican pesos`, `1 btc to usd`, `100 usd to btc`, `5 btc in eth`, `100 eur`
@@ -459,7 +466,7 @@ Disable **Calculate Anything**, **Unit Converter**, and **Currency Converter** i
         "readme": readme,
         "uidata": uidata,
         "userconfigurationconfig": userconfig,
-        "version": "1.0.0",
+        "version": "1.1.0",
         "webaddress": webaddress,
     }
 

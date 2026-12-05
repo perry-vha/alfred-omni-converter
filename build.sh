@@ -34,7 +34,7 @@ swift run --disable-sandbox goldens
 
 STAGE_DIR="$ROOT_DIR/dist/OmniConverter.workflow"
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/triggers"
 
 if [[ "$UNIVERSAL" == "true" ]]; then
   echo "==> Building universal release binary (arm64 + x86_64)..."
@@ -55,6 +55,16 @@ if [[ "$SIGN_ID" == "-" ]]; then
 else
   codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$STAGE_DIR/alfred-omni"
 fi
+
+echo "==> Creating zero-shell External Script trigger symlinks..."
+TRIGGERS=(
+  p_0 p_1 p_2 p_3 p_4 p_5 p_6 p_7 p_8 p_9
+  p_dot p_minus p_usd p_eur p_gbp p_jpy
+  mode_auto mode_units mode_currency mode_time mode_vat mode_status mode_omni_action
+)
+for t in "${TRIGGERS[@]}"; do
+  ln -s "../alfred-omni" "$STAGE_DIR/triggers/$t"
+done
 
 echo "==> Copying bundled lexicons and assets..."
 cp -R "$ROOT_DIR/Resources/lexicon" "$STAGE_DIR/lexicon"
@@ -81,7 +91,7 @@ fi
 echo "==> Verifying icon parity (flags, crypto, domains)..."
 swift run --disable-sandbox goldens --verify-icons "$STAGE_DIR/images"
 
-echo "==> Generating Alfred 5 info.plist..."
+echo "==> Generating Alfred 5 & 6 info.plist..."
 if [[ ! -x "$ROOT_DIR/.venv/bin/python" ]]; then
   python3 -m venv "$ROOT_DIR/.venv"
 fi
@@ -89,7 +99,8 @@ fi
 
 OUT_ZIP="$ROOT_DIR/dist/OmniConverter.alfredworkflow"
 rm -f "$OUT_ZIP"
-(cd "$STAGE_DIR" && zip -q -r "$OUT_ZIP" .)
+# -y preserves symlinks so the 23 zero-shell triggers add ~0 bytes instead of duplicating the binary!
+(cd "$STAGE_DIR" && zip -y -q -r "$OUT_ZIP" .)
 
 echo "==> Built: $OUT_ZIP"
 ls -lh "$OUT_ZIP" "$STAGE_DIR/alfred-omni"
