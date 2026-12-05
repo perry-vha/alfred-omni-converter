@@ -1,6 +1,7 @@
 {
   "language": "en",
   "stop_words": ["to", "in", "as", "into", "="],
+  "tax_words": ["tax", "vat"],
   "unit_aliases": {
     "meter": "m", "meters": "m", "metre": "m", "metres": "m",
     "kilometer": "km", "kilometers": "km", "kilometre": "km", "kilometres": "km",

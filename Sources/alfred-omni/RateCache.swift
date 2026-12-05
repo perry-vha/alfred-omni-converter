@@ -83,6 +83,27 @@ final class RateCache {
         }
     }
 
+    /// Reads whatever is currently on disk without spawning network fetches (used by `omni` status menu).
+    func peekCachedSnapshot() -> RateSnapshot {
+        RateSnapshot(fiat: readSnapshot(from: fiatFile), crypto: readSnapshot(from: cryptoFile))
+    }
+
+    /// Forces an immediate refresh of both fiat & crypto caches and returns a human summary.
+    func forceRefreshNow() -> String {
+        guard acquireLock() else { return "Rate refresh already in progress." }
+        defer { releaseLock() }
+        var parts: [String] = []
+        if let f = fetchFiatSync(deadline: Date().addingTimeInterval(8.0)) {
+            writeSnapshotAtomically(f, to: fiatFile)
+            parts.append("Fiat (\(f.rates.count))")
+        }
+        if let c = fetchCryptoSync(deadline: Date().addingTimeInterval(10.0)) {
+            writeSnapshotAtomically(c, to: cryptoFile)
+            parts.append("Crypto (\(c.rates.count))")
+        }
+        return parts.isEmpty ? "Refresh failed — check your connection." : "Updated: \(parts.joined(separator: ", "))"
+    }
+
     func clearAll() {
         try? FileManager.default.removeItem(at: fiatFile)
         try? FileManager.default.removeItem(at: cryptoFile)

@@ -38,6 +38,7 @@ public enum TypographyEngine {
 
         let pxVal = toPixels(value, unit: from, basePx: basePx)
         let baseStr = Formatting.formatRawDouble(basePx, maxFractionDigits: 2)
+        let cssIcon = AlfredIcon(path: "images/domains/css.png")
 
         return targets.map { target in
             let converted = fromPixels(pxVal, unit: target, basePx: basePx)
@@ -52,12 +53,15 @@ public enum TypographyEngine {
             let copyArg = context.settings.copyIncludeUnit ? title : formattedNum
             let rawArg = Formatting.formatRawDouble(converted, maxFractionDigits: 6)
             let inputStr = Formatting.formatRawDouble(value, maxFractionDigits: 4)
+            let subtitle = "\(inputStr)\(from.rawValue) → \(target.displayName) (base \(baseStr)px)"
             return AlfredItem(
                 uid: "css-\(from.rawValue)-\(target.rawValue)",
                 title: title,
-                subtitle: "\(inputStr)\(from.rawValue) → \(target.displayName) (base \(baseStr)px)",
+                subtitle: subtitle,
                 arg: copyArg,
                 valid: true,
+                icon: cssIcon,
+                text: AlfredText(copy: nil, largetype: "\(inputStr)\(from.rawValue) = \(title)\nBase \(baseStr)px"),
                 mods: Formatting.buildMods(formattedArg: copyArg, rawArg: rawArg)
             )
         }

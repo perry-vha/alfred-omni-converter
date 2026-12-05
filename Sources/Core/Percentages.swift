@@ -116,6 +116,8 @@ public enum PercentageEngine {
         Formatting.formatDecimal(d, decimals: 2, isCrypto: false, settings: context.settings, locale: context.locale)
     }
 
+    private static let percentIcon = AlfredIcon(path: "images/domains/percent.png")
+
     private static func makeItem(value: Decimal, suffix: String, subtitle: String, context: EvaluationContext) -> AlfredItem {
         let formatted = fmt(value, context) + suffix
         let raw = Formatting.formatRawDecimal(value, maxFractionDigits: 6)
@@ -125,6 +127,8 @@ public enum PercentageEngine {
             subtitle: subtitle,
             arg: formatted,
             valid: true,
+            icon: percentIcon,
+            text: AlfredText(copy: nil, largetype: "\(formatted)\n\(subtitle)"),
             mods: Formatting.buildMods(formattedArg: formatted, rawArg: raw)
         )
     }

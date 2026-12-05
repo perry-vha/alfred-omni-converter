@@ -6,6 +6,7 @@ cd "$ROOT_DIR"
 
 SIGN_ID="-"
 UNIVERSAL=false
+WEBADDRESS=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +17,10 @@ while [[ $# -gt 0 ]]; do
     --universal)
       UNIVERSAL=true
       shift
+      ;;
+    --webaddress)
+      WEBADDRESS="$2"
+      shift 2
       ;;
     *)
       echo "Unknown arg: $1" >&2
@@ -45,9 +50,13 @@ cp "$BIN_PATH" "$STAGE_DIR/alfred-omni"
 chmod +x "$STAGE_DIR/alfred-omni"
 
 echo "==> Signing binary ($SIGN_ID)..."
-codesign --force --sign "$SIGN_ID" "$STAGE_DIR/alfred-omni"
+if [[ "$SIGN_ID" == "-" ]]; then
+  codesign --force --sign - "$STAGE_DIR/alfred-omni"
+else
+  codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$STAGE_DIR/alfred-omni"
+fi
 
-echo "==> Copying bundled lexicons..."
+echo "==> Copying bundled lexicons and assets..."
 cp -R "$ROOT_DIR/Resources/lexicon" "$STAGE_DIR/lexicon"
 
 if [[ -d "$ROOT_DIR/Resources/flags" ]]; then
@@ -55,15 +64,28 @@ if [[ -d "$ROOT_DIR/Resources/flags" ]]; then
   cp -R "$ROOT_DIR/Resources/flags/"* "$STAGE_DIR/images/flags/"
 fi
 
+if [[ -d "$ROOT_DIR/Resources/crypto" ]]; then
+  mkdir -p "$STAGE_DIR/images/crypto"
+  cp -R "$ROOT_DIR/Resources/crypto/"* "$STAGE_DIR/images/crypto/"
+fi
+
+if [[ -d "$ROOT_DIR/Resources/domains" ]]; then
+  mkdir -p "$STAGE_DIR/images/domains"
+  cp -R "$ROOT_DIR/Resources/domains/"* "$STAGE_DIR/images/domains/"
+fi
+
 if [[ -f "$ROOT_DIR/Resources/icon.png" ]]; then
   cp "$ROOT_DIR/Resources/icon.png" "$STAGE_DIR/icon.png"
 fi
+
+echo "==> Verifying icon parity (flags, crypto, domains)..."
+swift run --disable-sandbox goldens --verify-icons "$STAGE_DIR/images"
 
 echo "==> Generating Alfred 5 info.plist..."
 if [[ ! -x "$ROOT_DIR/.venv/bin/python" ]]; then
   python3 -m venv "$ROOT_DIR/.venv"
 fi
-"$ROOT_DIR/.venv/bin/python" "$ROOT_DIR/scripts/generate_plist.py" "$STAGE_DIR/info.plist"
+"$ROOT_DIR/.venv/bin/python" "$ROOT_DIR/scripts/generate_plist.py" "$STAGE_DIR/info.plist" "$WEBADDRESS"
 
 OUT_ZIP="$ROOT_DIR/dist/OmniConverter.alfredworkflow"
 rm -f "$OUT_ZIP"

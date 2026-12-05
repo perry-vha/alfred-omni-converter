@@ -1,6 +1,7 @@
 {
   "language": "es",
   "stop_words": ["a", "en", "como", "to", "in", "as", "="],
+  "tax_words": ["iva", "impuesto", "tax", "vat"],
   "unit_aliases": {
     "metro": "m", "metros": "m",
     "kilometro": "km", "kilometros": "km", "kilómetro": "km", "kilómetros": "km",

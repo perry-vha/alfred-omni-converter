@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates Alfred 5 info.plist for Omni Converter with zero drift across all 17 prefix triggers."""
+"""Generates Alfred 5 info.plist for Omni Converter with zero drift across all 16 prefix triggers."""
 
 import plistlib
 import sys
@@ -53,7 +53,7 @@ def make_script_filter(
     }
 
 
-def build_plist() -> dict:
+def build_plist(webaddress: str = "") -> dict:
     objects = []
     connections = {}
     uidata = {}
@@ -63,9 +63,9 @@ def build_plist() -> dict:
     ua_uid = uid("universal-action")
     hotkey_uid = uid("hotkey")
     ua_sf_uid = uid("sf-universal")
-    clear_kw_uid = uid("kw-clear")
-    clear_script_uid = uid("script-clear")
-    clear_notif_uid = uid("notif-clear")
+    omni_sf_uid = uid("sf-omni-status")
+    omni_action_uid = uid("script-omni-action")
+    omni_notif_uid = uid("notif-omni")
 
     def connect_to_output(src_uid: str):
         connections[src_uid] = [
@@ -77,14 +77,13 @@ def build_plist() -> dict:
             }
         ]
 
-    # 1. 17 keywordless prefix triggers (0-9, ., -, $, €, £, ¥)
+    # 1. 16 keywordless prefix triggers (0-9, ., -, $, €, £, ¥)
     prefixes = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
         ".", "-", "$", "€", "£", "¥",
     ]
     for idx, ch in enumerate(prefixes):
         u = uid(f"prefix-{ch}")
-        # Single-quote the prefix safely for zsh
         safe_prefix = ch.replace("'", "'\\''")
         script = f'./alfred-omni --mode auto --prefix \'{safe_prefix}\' "$1"'
         objects.append(make_script_filter(u, keyword=ch, script=script, withspace=False, argumenttype=1))
@@ -153,7 +152,7 @@ def build_plist() -> dict:
             keyword="",
             script='./alfred-omni --mode auto "$1"',
             title="Omni Converter",
-            subtext="Convert units, currency, crypto, %, VAT, CSS, time",
+            subtext="Convert units, currency, crypto, %, tax/VAT, CSS, time",
             withspace=True,
             argumenttype=0,
             queuemode=1,
@@ -162,9 +161,9 @@ def build_plist() -> dict:
     connections[ua_uid] = [{"destinationuid": ua_sf_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": True}]
     connections[hotkey_uid] = [{"destinationuid": ua_sf_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": False}]
     connect_to_output(ua_sf_uid)
-    uidata[ua_uid] = {"xpos": 60.0, "ypos": 1200.0}
-    uidata[hotkey_uid] = {"xpos": 60.0, "ypos": 1320.0}
-    uidata[ua_sf_uid] = {"xpos": 240.0, "ypos": 1240.0}
+    uidata[ua_uid] = {"xpos": 60.0, "ypos": 1320.0}
+    uidata[hotkey_uid] = {"xpos": 60.0, "ypos": 1440.0}
+    uidata[ua_sf_uid] = {"xpos": 240.0, "ypos": 1360.0}
 
     # 4. Output pipeline (JSON utility sets autopaste from `{var:paste}` -> Copy to Clipboard)
     objects.append({
@@ -190,108 +189,113 @@ def build_plist() -> dict:
     uidata[json_cfg_uid] = {"xpos": 520.0, "ypos": 500.0}
     uidata[clipboard_uid] = {"xpos": 680.0, "ypos": 485.0}
 
-    # 5. Clear Cache utility (`_calc_clear`)
-    objects.append({
-        "config": {
-            "argumenttype": 2,
-            "keyword": "_calc_clear",
-            "subtext": "Clear cached fiat and cryptocurrency exchange rates",
-            "text": "Omni Converter: Clear Rate Cache",
-            "withspace": False,
-        },
-        "type": "alfred.workflow.input.keyword",
-        "uid": clear_kw_uid,
-        "version": 1,
-    })
+    # 5. Discoverable `omni` utility menu (rate status, refresh now, clear cache, alias count)
+    objects.append(
+        make_script_filter(
+            omni_sf_uid,
+            keyword="omni",
+            script='./alfred-omni --mode status "$1"',
+            title="Omni Converter Utility",
+            subtext="Rate status, refresh exchange rates, clear cache, alias summary",
+            withspace=False,
+            argumenttype=1,
+            queuemode=1,
+        )
+    )
     objects.append({
         "config": {
             "concurrently": False,
             "escaping": 102,
-            "script": "./alfred-omni --clear-cache",
+            "script": 'if [[ "$1" == "refresh" ]]; then ./alfred-omni --force-refresh; elif [[ "$1" == "clear" ]]; then ./alfred-omni --clear-cache; fi',
             "scriptargtype": 1,
             "scriptfile": "",
             "type": 11,
         },
         "type": "alfred.workflow.action.script",
-        "uid": clear_script_uid,
+        "uid": omni_action_uid,
         "version": 2,
     })
     objects.append({
         "config": {
             "lastpathcomponent": False,
-            "onlyshowifquerypopulated": False,
+            "onlyshowifquerypopulated": True,
             "removeextension": False,
             "text": "{query}",
             "title": "Omni Converter",
         },
         "type": "alfred.workflow.output.notification",
-        "uid": clear_notif_uid,
+        "uid": omni_notif_uid,
         "version": 1,
     })
-    connections[clear_kw_uid] = [{"destinationuid": clear_script_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": False}]
-    connections[clear_script_uid] = [{"destinationuid": clear_notif_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": False}]
-    uidata[clear_kw_uid] = {"xpos": 60.0, "ypos": 1460.0}
-    uidata[clear_script_uid] = {"xpos": 240.0, "ypos": 1460.0}
-    uidata[clear_notif_uid] = {"xpos": 420.0, "ypos": 1460.0}
+    connections[omni_sf_uid] = [{"destinationuid": omni_action_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": False}]
+    connections[omni_action_uid] = [{"destinationuid": omni_notif_uid, "modifiers": 0, "modifiersubtext": "", "vitoclose": False}]
+    uidata[omni_sf_uid] = {"xpos": 60.0, "ypos": 1580.0}
+    uidata[omni_action_uid] = {"xpos": 240.0, "ypos": 1580.0}
+    uidata[omni_notif_uid] = {"xpos": 420.0, "ypos": 1580.0}
 
-    # 6. Alfred 5 Workflow Configuration Panel
+    # 6. Alfred 5 Workflow Configuration Panel (22 fields, 3 clean groups: Everyday -> Keywords -> Advanced)
     userconfig = [
-        {
-            "config": {"default": "conv", "placeholder": "conv", "required": False, "trim": True},
-            "description": "Keyword for interactive unit browsing (e.g. conv 42 km).",
-            "label": "Units Keyword",
-            "type": "textfield",
-            "variable": "conv_keyword",
-        },
-        {
-            "config": {"default": "cur", "placeholder": "cur", "required": False, "trim": True},
-            "description": "Keyword for interactive fiat & crypto browsing (e.g. cur 100 usd).",
-            "label": "Currency Keyword",
-            "type": "textfield",
-            "variable": "cur_keyword",
-        },
-        {
-            "config": {"default": "time", "placeholder": "time", "required": False, "trim": True},
-            "description": "Keyword for timestamps, relative dates, workdays, and countdowns.",
-            "label": "Time Keyword",
-            "type": "textfield",
-            "variable": "time_keyword",
-        },
-        {
-            "config": {"default": "vat", "placeholder": "vat", "required": False, "trim": True},
-            "description": "Keyword for VAT / Sales Tax calculations (interchangeable with Tax Keyword).",
-            "label": "VAT Keyword",
-            "type": "textfield",
-            "variable": "vat_keyword",
-        },
-        {
-            "config": {"default": "tax", "placeholder": "tax", "required": False, "trim": True},
-            "description": "Alternate keyword for Tax / VAT calculations (interchangeable with VAT Keyword).",
-            "label": "Tax Keyword",
-            "type": "textfield",
-            "variable": "tax_keyword",
-        },
-        {
-            "config": {
-                "default": "en",
-                "pairs": [["English", "en"], ["Español", "es"], ["Svenska", "sv"]],
-            },
-            "description": "Primary natural-language lexicon (English always remains active as fallback).",
-            "label": "Language",
-            "type": "popupbutton",
-            "variable": "language",
-        },
+        # --- Everyday (11 fields) ---
         {
             "config": {"default": "USD, EUR", "placeholder": "USD, EUR", "required": False, "trim": True},
-            "description": "Comma-separated target currencies for single-currency queries (e.g. 100 gbp or 1 btc).",
-            "label": "Base Currencies",
+            "description": "Default target currencies for single-currency queries (e.g. 100 gbp or 1 btc).",
+            "label": "Default Currencies",
             "type": "textfield",
             "variable": "base_currencies",
         },
         {
+            "config": {"default": "", "placeholder": "e.g. 8.875%", "required": False, "trim": True},
+            "description": "Default rate for tax/vat queries and inline 100 + tax (override anytime with e.g. tax 400 20%).",
+            "label": "Tax / VAT Rate",
+            "type": "textfield",
+            "variable": "vat_value",
+        },
+        {
+            "config": {
+                "default": "locale",
+                "pairs": [
+                    ["macOS System Locale", "locale"],
+                    ["1,234.56", "comma_dot"],
+                    ["1.234,56", "dot_comma"],
+                    ["1 234,56", "space_comma"],
+                ],
+            },
+            "description": "Grouping and decimal formatting for displayed results.",
+            "label": "Number Format",
+            "type": "popupbutton",
+            "variable": "number_output_format",
+        },
+        {
+            "config": {"defaultvalue": 3, "markercount": 10, "maxvalue": 9, "minvalue": 0, "onlystoponmarkers": True, "showmarkers": True},
+            "description": "Maximum fraction digits for physical unit conversions.",
+            "label": "Unit Decimals",
+            "type": "slider",
+            "variable": "decimal_places",
+        },
+        {
+            "config": {
+                "default": "2",
+                "pairs": [["Auto", "-1"], ["0", "0"], ["2", "2"], ["3", "3"], ["4", "4"]],
+            },
+            "description": "",
+            "label": "Currency Decimals",
+            "type": "popupbutton",
+            "variable": "currency_decimals",
+        },
+        {
+            "config": {
+                "default": "-1",
+                "pairs": [["Auto (up to 8)", "-1"], ["2", "2"], ["4", "4"], ["6", "6"], ["8", "8"]],
+            },
+            "description": "",
+            "label": "Crypto Decimals",
+            "type": "popupbutton",
+            "variable": "crypto_decimals",
+        },
+        {
             "config": {"default": True, "required": False, "text": "Include unit when copying"},
             "description": "",
-            "label": "Unit Output",
+            "label": "Results",
             "type": "checkbox",
             "variable": "copy_include_unit",
         },
@@ -317,126 +321,127 @@ def build_plist() -> dict:
             "variable": "split_feet",
         },
         {
-            "config": {"default": False, "required": False, "text": "Data Storage Binary Mode (1 MB = 1024 KB)"},
-            "description": "When unchecked, follows IEC standard (1 MB = 1000 KB, 1 MiB = 1024 KiB).",
-            "label": "",
+            "config": {"default": False, "required": False, "text": "Use binary sizing (1 MB = 1024 KB)"},
+            "description": "Unchecked uses IEC decimal sizing (1 MB = 1000 KB, 1 MiB = 1024 KiB).",
+            "label": "Data Sizes",
             "type": "checkbox",
             "variable": "datastorage_force_binary",
         },
+        # --- Keywords (5 fields) ---
         {
-            "config": {"defaultvalue": 3, "markercount": 10, "maxvalue": 9, "minvalue": 0, "onlystoponmarkers": True, "showmarkers": True},
-            "description": "Maximum fraction digits for physical unit conversions.",
-            "label": "Unit Decimals",
-            "type": "slider",
-            "variable": "decimal_places",
+            "config": {"default": "conv", "placeholder": "conv", "required": True, "trim": True},
+            "description": "Interactive unit browser & autocomplete (e.g. conv 42 km or conv km to mi).",
+            "label": "Units Keyword",
+            "type": "textfield",
+            "variable": "conv_keyword",
         },
         {
-            "config": {"default": "2", "placeholder": "2", "required": False, "trim": True},
-            "description": "Decimal places for fiat conversions (-1 for dynamic precision).",
-            "label": "Currency Decimals",
+            "config": {"default": "cur", "placeholder": "cur", "required": True, "trim": True},
+            "description": "Interactive fiat & crypto browser (e.g. cur 100 usd or cur btc usd).",
+            "label": "Currency Keyword",
             "type": "textfield",
-            "variable": "currency_decimals",
+            "variable": "cur_keyword",
         },
         {
-            "config": {"default": "-1", "placeholder": "-1", "required": False, "trim": True},
-            "description": "Decimal places for crypto conversions (-1 for dynamic precision up to 8 digits).",
-            "label": "Crypto Decimals",
+            "config": {"default": "time", "placeholder": "time", "required": True, "trim": True},
+            "description": "Timestamps, relative dates, workdays, and countdowns.",
+            "label": "Time Keyword",
             "type": "textfield",
-            "variable": "crypto_decimals",
+            "variable": "time_keyword",
+        },
+        {
+            "config": {"default": "vat", "placeholder": "vat", "required": True, "trim": True},
+            "description": "Interchangeable with Tax Keyword.",
+            "label": "VAT Keyword",
+            "type": "textfield",
+            "variable": "vat_keyword",
+        },
+        {
+            "config": {"default": "tax", "placeholder": "tax", "required": True, "trim": True},
+            "description": "Interchangeable with VAT Keyword.",
+            "label": "Tax Keyword",
+            "type": "textfield",
+            "variable": "tax_keyword",
+        },
+        # --- Advanced (6 fields) ---
+        {
+            "config": {
+                "default": "en",
+                "pairs": [["English", "en"], ["Español", "es"], ["Svenska", "sv"]],
+            },
+            "description": "Primary natural-language lexicon (English always remains active).",
+            "label": "Language",
+            "type": "popupbutton",
+            "variable": "language",
         },
         {
             "config": {
                 "default": "auto",
                 "pairs": [["Auto-detect", "auto"], ["Dot (23.51)", "dot"], ["Comma (23,51)", "comma"]],
             },
-            "description": "Decimal separator used in your input queries.",
+            "description": "Decimal separator expected in your typed queries.",
             "label": "Input Decimal",
             "type": "popupbutton",
             "variable": "decimal_separator",
         },
         {
-            "config": {
-                "default": "comma_dot",
-                "pairs": [["1,234.56", "comma_dot"], ["1.234,56", "dot_comma"], ["1 234,56", "space_comma"], ["macOS System Locale", "locale"]],
-            },
-            "description": "Number formatting style for output results.",
-            "label": "Output Format",
-            "type": "popupbutton",
-            "variable": "number_output_format",
-        },
-        {
-            "config": {"default": "16%", "placeholder": "16%", "required": False, "trim": True},
-            "description": "Default VAT percentage (override inline with e.g. vat 400 20%).",
-            "label": "VAT Percentage",
-            "type": "textfield",
-            "variable": "vat_value",
-        },
-        {
-            "config": {"default": "16px", "placeholder": "16px", "required": False, "trim": True},
-            "description": "Root pixel size for CSS px/em/rem/pt conversions.",
-            "label": "CSS Base Pixels",
-            "type": "textfield",
-            "variable": "pixels_base",
-        },
-        {
-            "config": {"default": "", "placeholder": "System Local (e.g. America/New_York)", "required": False, "trim": True},
-            "description": "Leave blank to use your Mac's current timezone automatically.",
-            "label": "Timezone",
-            "type": "textfield",
-            "variable": "timezone",
-        },
-        {
-            "config": {"default": "d MMMM, yyyy, h:mm:ss a", "placeholder": "d MMMM, yyyy, h:mm:ss a | yyyy-MM-dd HH:mm", "required": False, "trim": True},
-            "description": "Unicode date format(s) separated by | (pipe).",
-            "label": "Date Format(s)",
+            "config": {"default": "d MMMM, yyyy, h:mm:ss a", "placeholder": "d MMMM, yyyy, h:mm:ss a", "required": False, "trim": True},
+            "description": "Unicode date format(s) separated by | (ISO 8601 and Unix timestamp are always included).",
+            "label": "Date Formats",
             "type": "textfield",
             "variable": "date_format",
         },
         {
-            "config": {"default": "12", "placeholder": "12", "required": False, "trim": True},
-            "description": "Hours to cache fiat exchange rates (open.er-api.com, no key needed).",
-            "label": "Fiat Cache (Hours)",
+            "config": {"default": "16px", "placeholder": "16px", "required": False, "trim": True},
+            "description": "Root pixel size for CSS px / em / rem / pt conversions.",
+            "label": "CSS Base Size",
             "type": "textfield",
-            "variable": "currency_cache_hours",
+            "variable": "pixels_base",
         },
         {
-            "config": {"default": "1", "placeholder": "1", "required": False, "trim": True},
-            "description": "Hours to cache live crypto rates (Coinbase API, no key needed).",
-            "label": "Crypto Cache (Hours)",
-            "type": "textfield",
-            "variable": "cryptocurrency_cache_hours",
+            "config": {"default": "", "required": False, "trim": True, "verticalsize": 3},
+            "description": "One per line (# comments ignored): bucks = USD, klick = km, quid = GBP. Check `omni` for load status.",
+            "label": "Custom Aliases",
+            "type": "textarea",
+            "variable": "custom_aliases",
         },
         {
-            "config": {"default": "", "placeholder": "Optional (for 5,000+ long-tail coins)", "required": False, "trim": True},
-            "description": "Optional free CoinMarketCap API key. Hundreds of major coins work out of the box without any key.",
+            "config": {"default": "", "placeholder": "Optional — for 5,000+ long-tail coins", "required": False, "trim": True},
+            "description": "Optional free CoinMarketCap key. Hundreds of major coins work out of the box via Coinbase with no key.",
             "label": "CoinMarketCap Key",
             "type": "textfield",
             "variable": "apikey_coinmarket",
         },
     ]
 
-    readme = """## Omni Converter (Drop-in Replacement for Calculate Anything)
+    readme = """## Omni Converter
 
-Zero-dependency Swift workflow combining **Calculate Anything**, **Unit Converter**, and **Currency Converter**.
+Zero-dependency Swift Alfred 5 workflow unifying **Calculate Anything**, **Unit Converter**, and **Currency Converter**.
 
 ### Keywordless Natural Language (just start typing!)
 - **Fiat & Crypto:** `100 usd to eur`, `$100 to mxn`, `100 us dollars in mexican pesos`, `1 btc to usd`, `100 usd to btc`, `5 btc in eth`, `100 eur`
 - **Units & Storage:** `100km to mi`, `200 metros a km`, `-25F to C`, `10 days hr`, `100 Nm to ftlb`, `400MiB to kib`
-- **Percentages:** `120 + 30%`, `120 - 30%`, `15% of 50`, `40 as a % of 50`
+- **Percentages & Tax:** `120 + 30%`, `15% of 50`, `40 as a % of 50`, `100 + tax`, `100 - vat`
 - **CSS / Typography:** `12px`, `12px to em`, `12px in em base 17px`, `2rem to pt`
 
 ### Dedicated Keywords
-- `conv <number>` — Interactive unit browser & autocomplete
-- `cur <number>` — Interactive fiat + crypto browser & autocomplete
+- `conv <query>` — Interactive unit browser (e.g. `conv 1`, `conv km to mi`)
+- `cur <query>` — Interactive fiat & crypto browser (e.g. `cur 1`, `cur btc usd`)
 - `time <expr>` — Timestamps (`time 1577836800`), relative (`time +3 workdays`), countdowns (`time days until 31 december`)
-- `vat <amount>` — VAT breakdown (+VAT, VAT amount, reverse VAT)
-- `_calc_clear` — Clear cached exchange rates
+- `tax` / `vat <amount>` — Tax / VAT breakdown (+tax, tax amount, pre-tax; inline override e.g. `tax 100 8.875%`)
+- `omni` — Rate cache status, force refresh, clear cache, and custom alias summary
 
-### Action Modifiers
+### Modifiers & Shortcuts
 - `↩` Copy formatted result
 - `⌘↩` Paste result to frontmost app
 - `⌥↩` Copy raw unformatted number
 - `⌃↩` Copy single-unit rate
+- `⌘L` Large Type breakdown (with data source attribution)
+
+### Data Sources & Privacy
+- Fiat rates: [ExchangeRate-API](https://www.exchangerate-api.com) (`open.er-api.com`, keyless)
+- Crypto rates: [Coinbase](https://api.coinbase.com) (keyless live) · fallback [fawazahmed0/currency-api](https://github.com/fawazahmed0/currency-api) · optional CoinMarketCap key
+- Zero telemetry; non-currency queries never touch the network.
 
 ### Migration Note
 Disable **Calculate Anything**, **Unit Converter**, and **Currency Converter** in Alfred Preferences to avoid duplicate results.
@@ -447,7 +452,7 @@ Disable **Calculate Anything**, **Unit Converter**, and **Currency Converter** i
         "category": "Tools",
         "connections": connections,
         "createdby": "Perry",
-        "description": "Convert units, fiat, crypto, percentages, VAT, CSS, and time — zero dependencies",
+        "description": "Convert units, fiat, crypto, percentages, tax/VAT, CSS, and time — zero dependencies",
         "disabled": False,
         "name": "Omni Converter",
         "objects": objects,
@@ -455,14 +460,15 @@ Disable **Calculate Anything**, **Unit Converter**, and **Currency Converter** i
         "uidata": uidata,
         "userconfigurationconfig": userconfig,
         "version": "1.0.0",
-        "webaddress": "",
+        "webaddress": webaddress,
     }
 
 
 def main():
     out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("dist/OmniConverter.workflow/info.plist")
+    webaddress = sys.argv[2] if len(sys.argv) > 2 else ""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    plist = build_plist()
+    plist = build_plist(webaddress=webaddress)
     with open(out_path, "wb") as f:
         plistlib.dump(plist, f, fmt=plistlib.FMT_XML)
     print(f"Generated {out_path}")

@@ -80,7 +80,19 @@ public struct UnitDef {
 public final class UnitRegistry {
     public static let shared = UnitRegistry()
 
+    public static let popularUnitSymbols: [String] = [
+        "km", "mi", "m", "ft", "in", "cm",
+        "kg", "lb", "oz", "g",
+        "°C", "°F",
+        "L", "gal", "mL", "cup",
+        "GB", "MB", "TB", "GiB",
+        "hr", "min", "day", "km/h", "mph"
+    ]
+
+    private static let unitsIcon = AlfredIcon(path: "images/domains/units.png")
+
     public let allUnits: [UnitDef]
+    public let popularOrderedUnits: [UnitDef]
     public let byExactSymbol: [String: UnitDef]
     public let byLowerSymbol: [String: [UnitDef]]
     public let byLowerName: [String: UnitDef]
@@ -403,6 +415,20 @@ public final class UnitRegistry {
             cats[u.category, default: []].append(u)
         }
 
+        var popular: [UnitDef] = []
+        var seenSymbols = Set<String>()
+        for sym in Self.popularUnitSymbols {
+            if let u = exact[sym], !seenSymbols.contains(sym) {
+                popular.append(u)
+                seenSymbols.insert(sym)
+            }
+        }
+        for u in list where !seenSymbols.contains(u.symbol) {
+            popular.append(u)
+            seenSymbols.insert(u.symbol)
+        }
+        self.popularOrderedUnits = popular
+
         self.byExactSymbol = exact
         self.byLowerSymbol = lower
         self.byLowerName = names
@@ -418,7 +444,8 @@ public final class UnitRegistry {
     /// Resolves a unit token with case-sensitive symbol matching FIRST, then lexicon aliases,
     /// then unambiguous case-insensitive symbol/name fallback.
     public func resolve(_ rawToken: String, lexicon: Lexicon, allowTempShorthand: Bool = false) -> UnitDef? {
-        let token = rawToken.trimmingCharacters(in: .whitespaces)
+        let aliased = lexicon.applyCustomAlias(rawToken)
+        let token = aliased.trimmingCharacters(in: .whitespaces)
         guard !token.isEmpty else { return nil }
 
         let lower = token.lowercased()
@@ -529,6 +556,7 @@ public final class UnitRegistry {
         }
 
         let inputFormatted = Formatting.formatDouble(value, maxFractionDigits: settings.unitDecimalPlaces, settings: settings, locale: locale, allowScientific: false)
+        let largeType = "\(inputFormatted) \(from.symbol) = \(displayTitle)\n\(from.name) → \(to.name)"
         return AlfredItem(
             uid: "\(from.symbol)->\(to.symbol)",
             title: displayTitle,
@@ -536,6 +564,8 @@ public final class UnitRegistry {
             arg: copyArg,
             autocomplete: "\(inputFormatted) \(from.symbol) to \(to.symbol)",
             valid: true,
+            icon: Self.unitsIcon,
+            text: AlfredText(copy: nil, largetype: largeType),
             mods: Formatting.buildMods(
                 formattedArg: copyArg,
                 rawArg: rawArg,

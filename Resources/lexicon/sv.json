@@ -1,6 +1,7 @@
 {
   "language": "sv",
   "stop_words": ["till", "i", "som", "to", "in", "as", "="],
+  "tax_words": ["moms", "skatt", "tax", "vat"],
   "unit_aliases": {
     "meter": "m",
     "kilometer": "km",

@@ -9,6 +9,8 @@ public struct ParsedConversion: Equatable {
 }
 
 public enum QueryEvaluator {
+    private static let unitsIcon = AlfredIcon(path: "images/domains/units.png")
+
     /// Fast pre-check so the CLI avoids loading or fetching exchange rates for non-currency queries.
     public static func detectRateNeeds(
         query: String,
@@ -18,7 +20,7 @@ public enum QueryEvaluator {
         locale: Locale
     ) -> (needsFiat: Bool, needsCrypto: Bool) {
         switch mode {
-        case .units, .time, .vat:
+        case .units, .time, .vat, .status:
             return (false, false)
         case .currency:
             return (true, true)
@@ -27,6 +29,12 @@ public enum QueryEvaluator {
             if q.count < 2 || NumberLexer.isPureArithmetic(q) || q.contains("%") {
                 return (false, false)
             }
+            // Early-out for inline `100 + tax`, `$100 + tax`, `100 - vat` so `$100 + tax` never touches network
+            let dummyCtx = EvaluationContext(locale: locale, settings: settings, lexicon: lexicon)
+            if VATEngine.inlineOp(q, context: dummyCtx) != nil {
+                return (false, false)
+            }
+
             guard let parsed = parseConversion(q, lexicon: lexicon, settings: settings, locale: locale) else {
                 return (false, false)
             }
@@ -47,7 +55,6 @@ public enum QueryEvaluator {
             let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: lexicon, rates: emptyRates, allowAllCrypto: false)
             let targCur = parsed.target.flatMap { CurrencyEngine.resolve($0, lexicon: lexicon, rates: emptyRates, allowAllCrypto: false) }
 
-            // Check if target looks like an uppercase 2-6 char crypto ticker (e.g. `100 btc BTT`)
             let targetLooksCryptoTicker = parsed.target.map { t in
                 t.count >= 2 && t.count <= 6 && t.allSatisfy({ $0.isLetter }) && UnitRegistry.shared.resolve(t, lexicon: lexicon) == nil
             } ?? false
@@ -82,9 +89,66 @@ public enum QueryEvaluator {
         case .currency:
             return AlfredResponse(items: evaluateCurrencyInteractive(q, context: context))
 
+        case .status:
+            return AlfredResponse(items: evaluateStatusMenu(q, context: context))
+
         case .auto:
-            return AlfredResponse(items: evaluateAuto(q, context: context))
+            // Strip `autocomplete` in keywordless mode so pressing Tab never prepends a duplicate prefix digit.
+            let items = evaluateAuto(q, context: context).map { item -> AlfredItem in
+                var copy = item
+                copy.autocomplete = nil
+                return copy
+            }
+            return AlfredResponse(items: items)
         }
+    }
+
+    // MARK: - `omni` Utility Menu
+
+    private static func evaluateStatusMenu(_ filter: String, context: EvaluationContext) -> [AlfredItem] {
+        let fiatText: String
+        if let f = context.rates.fiat {
+            fiatText = "\(f.source) · \(f.rates.count) currencies · \(CurrencyEngine.ageLabel(f.updatedAt, now: context.now))"
+        } else {
+            fiatText = "not cached yet"
+        }
+
+        let cryptoText: String
+        if let c = context.rates.crypto {
+            cryptoText = "\(c.source) · \(c.rates.count) coins · \(CurrencyEngine.ageLabel(c.updatedAt, now: context.now))"
+        } else {
+            cryptoText = "not cached yet"
+        }
+
+        let aliasStats = context.lexicon.customAliasStats
+        let aliasSubtitle = "Custom aliases: \(aliasStats.loaded) loaded, \(aliasStats.ignored) ignored"
+
+        let allItems: [AlfredItem] = [
+            AlfredItem(
+                title: "Refresh Exchange Rates Now",
+                subtitle: "Fiat: \(fiatText)  |  Crypto: \(cryptoText)",
+                arg: "refresh",
+                valid: true
+            ),
+            AlfredItem(
+                title: "Clear Rate Cache",
+                subtitle: "Delete cached fiat & crypto rates so next query fetches fresh data",
+                arg: "clear",
+                valid: true
+            ),
+            AlfredItem(
+                title: "Omni Converter Status",
+                subtitle: aliasSubtitle,
+                valid: false
+            ),
+        ]
+
+        let q = filter.lowercased()
+        guard !q.isEmpty else { return allItems }
+        let matched = allItems.filter {
+            $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q)
+        }
+        return matched.isEmpty ? allItems : matched
     }
 
     // MARK: - Auto (Keywordless) Mode
@@ -93,20 +157,25 @@ public enum QueryEvaluator {
         guard q.count >= 2 else { return [] }
         if NumberLexer.isPureArithmetic(q) { return [] }
 
-        // 1. Percentages
+        // 1. Inline tax / VAT (`100 + tax`, `100 - tax`, `$100 + tax`, `100 + vat`)
+        if let inlineTax = VATEngine.inlineOp(q, context: context) {
+            return VATEngine.evaluateInline(amount: inlineTax.amount, add: inlineTax.add, context: context)
+        }
+
+        // 2. Percentages
         if q.contains("%") {
             let pctItems = PercentageEngine.evaluate(q, context: context)
             if !pctItems.isEmpty { return pctItems }
         }
 
-        // 2. Parse `number origin [connector] [target]`
+        // 3. Parse `number origin [connector] [target]`
         guard let parsed = parseConversion(q, lexicon: context.lexicon, settings: context.settings, locale: context.locale) else {
             return []
         }
 
-        // 3. Explicit target present -> disambiguate cleanly by target-domain compatibility!
+        // 4. Explicit target present -> disambiguate cleanly by target-domain compatibility!
         if let target = parsed.target, !target.isEmpty {
-            // 3a. CSS / Typography (`12px to em`, `12pt to px`, `12px in em base 17px`)
+            // 4a. CSS / Typography (`12px to em`, `12pt to px`, `12px in em base 17px`)
             let cssItems = TypographyEngine.evaluate(
                 value: parsed.doubleValue,
                 originToken: parsed.origin,
@@ -116,21 +185,27 @@ public enum QueryEvaluator {
             )
             if !cssItems.isEmpty { return cssItems }
 
-            // 3b. Currency / Crypto (`100 usd to mxn`, `10 ton to usd`, `100 btc BTT`, `$100 to eur`)
-            // Guard: if origin is in collisionAllowList (e.g. `ton`, `bar`, `ftm`) AND both tokens form a valid
-            // physical unit pair (`10 ton to kg`, `10 bar to psi`), let physical units win!
+            // 4b. Currency / Crypto (`100 usd to mxn`, `10 ton to usd`, `100 btc BTT`, `$100 to eur`)
             let unitPair = UnitRegistry.shared.resolvePair(parsed.origin, target, lexicon: context.lexicon)
             let originCollides = CurrencyData.collisionAllowList.contains(parsed.origin.uppercased())
             if !(originCollides && unitPair != nil),
                let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: false),
                let targCur = CurrencyEngine.resolve(target, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: true) {
-                if origCur.code != targCur.code,
-                   let item = CurrencyEngine.makeResultItem(amount: parsed.amount, from: origCur, to: targCur, context: context) {
-                    return [item]
+                if origCur.code != targCur.code {
+                    if let item = CurrencyEngine.makeResultItem(amount: parsed.amount, from: origCur, to: targCur, context: context) {
+                        return [item]
+                    }
+                    // Strictly when both sides resolved as currencies/crypto but rate is unavailable:
+                    return [AlfredItem(
+                        title: "Rates unavailable for \(origCur.code) → \(targCur.code)",
+                        subtitle: "Check your connection or run `omni` to refresh exchange rates",
+                        valid: false,
+                        icon: CurrencyEngine.icon(for: targCur)
+                    )]
                 }
             }
 
-            // 3c. Physical & Data Storage Units (`100 Nm to ftlb`, `100 nm to pm`, `-25F to C`, `200 metros a km`, `10 ton to kg`)
+            // 4c. Physical & Data Storage Units (`100 Nm to ftlb`, `100 nm to pm`, `-25F to C`, `200 metros a km`, `10 ton to kg`)
             if let (fromUnit, toUnit) = unitPair {
                 if let item = UnitRegistry.shared.makeResultItem(
                     value: parsed.doubleValue,
@@ -146,8 +221,7 @@ public enum QueryEvaluator {
             return []
         }
 
-        // 4. No target unit specified (`12px`, `12pt`, `100 eur`, `1 btc`, `$50`)
-        // 4a. CSS bare unit (`12px`, `2rem`, `12pt` — CSS points first per converged plan)
+        // 5. No target unit specified (`12px`, `12pt`, `100 eur`, `1 btc`, `$50`)
         let cssBare = TypographyEngine.evaluate(
             value: parsed.doubleValue,
             originToken: parsed.origin,
@@ -157,8 +231,6 @@ public enum QueryEvaluator {
         )
         if !cssBare.isEmpty { return cssBare }
 
-        // 4b. Currency / Crypto bare unit -> convert to configured base currencies (`100eur`, `1btc`, `$50`)
-        // Avoid hijacking physical units in collision allow-list when bare (e.g., `10 ton`, `10 bar`, `10 min`)
         let isCollisionAllowed = CurrencyData.collisionAllowList.contains(parsed.origin.uppercased())
         if !isCollisionAllowed,
            let origCur = CurrencyEngine.resolve(parsed.origin, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: false) {
@@ -169,30 +241,46 @@ public enum QueryEvaluator {
         return []
     }
 
-    // MARK: - Interactive `conv` Mode
+    // MARK: - Interactive `conv` Mode (popular-first, implicit 1, never empty)
 
     private static func evaluateUnitsInteractive(_ q: String, context: EvaluationContext) -> [AlfredItem] {
-        guard let lexed = NumberLexer.lexLeadingNumber(
+        guard !q.isEmpty else {
+            return [AlfredItem(
+                title: "Input a Value and Unit",
+                subtitle: "Examples: conv 42 km to mi  or  conv km to mi",
+                valid: false,
+                icon: unitsIcon
+            )]
+        }
+
+        let numVal: Double
+        let rem: String
+        if let lexed = NumberLexer.lexLeadingNumber(
             q,
             lexicon: context.lexicon,
             decimalMode: context.settings.decimalSeparator,
             locale: context.locale
-        ) else {
-            return [AlfredItem(title: "Input a Value and Unit", subtitle: "Example: conv 42 km to mi", valid: false)]
+        ) {
+            numVal = lexed.doubleValue
+            rem = lexed.remainder
+        } else {
+            // Implicit 1 when query starts with a unit (`conv km to mi`, `conv mile`)
+            numVal = 1.0
+            rem = q
         }
 
-        let valStr = Formatting.formatRawDouble(lexed.doubleValue, maxFractionDigits: 4)
-        let rem = lexed.remainder
+        let valStr = Formatting.formatRawDouble(numVal, maxFractionDigits: 4)
 
-        // Just a number -> show all units
+        // Just a number -> show popular units first!
         if rem.isEmpty {
-            return UnitRegistry.shared.allUnits.map { u in
+            return UnitRegistry.shared.popularOrderedUnits.map { u in
                 AlfredItem(
                     uid: u.symbol,
                     title: "\(valStr) \(u.symbol)",
                     subtitle: "\(u.name) (\(u.category.rawValue))",
                     autocomplete: "\(valStr) \(u.symbol) to ",
-                    valid: false
+                    valid: false,
+                    icon: unitsIcon
                 )
             }
         }
@@ -201,32 +289,58 @@ public enum QueryEvaluator {
 
         // Exact origin match?
         if let originUnit = UnitRegistry.shared.resolve(originPart, lexicon: context.lexicon, allowTempShorthand: true) {
+            if let t = targetPart, !t.isEmpty {
+                // Exact compatible target
+                if let exactTarget = UnitRegistry.shared.resolve(t, lexicon: context.lexicon, allowTempShorthand: originUnit.category == .temperature) {
+                    if exactTarget.category == originUnit.category {
+                        if exactTarget.symbol != originUnit.symbol,
+                           let item = UnitRegistry.shared.makeResultItem(value: numVal, from: originUnit, to: exactTarget, settings: context.settings, locale: context.locale) {
+                            return [item]
+                        }
+                    } else {
+                        return [AlfredItem(
+                            title: "Can't convert \(originUnit.name) to \(exactTarget.name)",
+                            subtitle: "\(originUnit.category.rawValue) and \(exactTarget.category.rawValue) are different kinds of unit",
+                            valid: false,
+                            icon: unitsIcon
+                        )]
+                    }
+                }
+            }
+
             let candidates = UnitRegistry.shared.search(targetPart ?? "", inCategory: originUnit.category)
                 .filter { $0.symbol != originUnit.symbol }
 
-            if let t = targetPart, !t.isEmpty,
-               let exactTarget = UnitRegistry.shared.resolve(t, lexicon: context.lexicon, allowTempShorthand: originUnit.category == .temperature),
-               exactTarget.category == originUnit.category,
-               exactTarget.symbol != originUnit.symbol,
-               let item = UnitRegistry.shared.makeResultItem(value: lexed.doubleValue, from: originUnit, to: exactTarget, settings: context.settings, locale: context.locale) {
-                return [item]
-            }
-
-            return candidates.compactMap { targetUnit in
+            let rows = candidates.compactMap { targetUnit in
                 UnitRegistry.shared.makeResultItem(
-                    value: lexed.doubleValue,
+                    value: numVal,
                     from: originUnit,
                     to: targetUnit,
                     settings: context.settings,
                     locale: context.locale
                 )
             }
+            if rows.isEmpty {
+                let tf = targetPart ?? ""
+                return [AlfredItem(
+                    title: "No \(originUnit.category.rawValue.lowercased()) unit matching “\(tf)”",
+                    subtitle: "Delete “\(tf)” to see all compatible \(originUnit.category.rawValue.lowercased()) units",
+                    valid: false,
+                    icon: unitsIcon
+                )]
+            }
+            return rows
         }
 
         // Partial origin filter
         let matches = UnitRegistry.shared.search(originPart)
         if matches.isEmpty {
-            return [AlfredItem(title: "No Matching Unit", subtitle: "Examples: km, lb, °C, GB, hr", valid: false)]
+            return [AlfredItem(
+                title: "No unit matching “\(originPart)”",
+                subtitle: "Examples: km, mi, lb, °C, GB, hr, day",
+                valid: false,
+                icon: unitsIcon
+            )]
         }
         return matches.map { u in
             AlfredItem(
@@ -234,31 +348,41 @@ public enum QueryEvaluator {
                 title: "\(valStr) \(u.symbol)",
                 subtitle: "\(u.name) (\(u.category.rawValue))",
                 autocomplete: "\(valStr) \(u.symbol) to ",
-                valid: false
+                valid: false,
+                icon: unitsIcon
             )
         }
     }
 
-    // MARK: - Interactive `cur` Mode
+    // MARK: - Interactive `cur` Mode (implicit 1, never empty)
 
     private static func evaluateCurrencyInteractive(_ q: String, context: EvaluationContext) -> [AlfredItem] {
-        guard let lexed = NumberLexer.lexLeadingNumber(
+        guard !q.isEmpty else {
+            return [AlfredItem(
+                title: "Input a Value and Currency or Crypto",
+                subtitle: "Examples: cur 42 EUR to USD, cur usd eur, or cur btc usd",
+                valid: false
+            )]
+        }
+
+        if let lexed = NumberLexer.lexLeadingNumber(
             q,
             lexicon: context.lexicon,
             decimalMode: context.settings.decimalSeparator,
             locale: context.locale
-        ) else {
-            return [AlfredItem(title: "Input a Value and Currency or Crypto", subtitle: "Example: cur 42 EUR to USD  or  cur 1 BTC to USD", valid: false)]
+        ) {
+            if let prefixSym = lexed.prefixSymbol {
+                let (_, targetPart) = splitInteractiveParts(lexed.remainder, lexicon: context.lexicon)
+                let tf = targetPart ?? (lexed.remainder.isEmpty ? nil : stripLeadingStopWord(lexed.remainder, lexicon: context.lexicon))
+                return CurrencyEngine.interactiveBrowse(amount: lexed.decimal, originFilter: prefixSym, targetFilter: tf, context: context)
+            }
+            let (originPart, targetPart) = splitInteractiveParts(lexed.remainder, lexicon: context.lexicon)
+            return CurrencyEngine.interactiveBrowse(amount: lexed.decimal, originFilter: originPart, targetFilter: targetPart, context: context)
         }
 
-        if let prefixSym = lexed.prefixSymbol {
-            let (_, targetPart) = splitInteractiveParts(lexed.remainder, lexicon: context.lexicon)
-            let tf = targetPart ?? (lexed.remainder.isEmpty ? nil : stripLeadingStopWord(lexed.remainder, lexicon: context.lexicon))
-            return CurrencyEngine.interactiveBrowse(amount: lexed.decimal, originFilter: prefixSym, targetFilter: tf, context: context)
-        }
-
-        let (originPart, targetPart) = splitInteractiveParts(lexed.remainder, lexicon: context.lexicon)
-        return CurrencyEngine.interactiveBrowse(amount: lexed.decimal, originFilter: originPart, targetFilter: targetPart, context: context)
+        // Implicit 1 when query starts with a currency or crypto (`cur usd eur`, `cur btc`)
+        let (originPart, targetPart) = splitInteractiveParts(q, lexicon: context.lexicon)
+        return CurrencyEngine.interactiveBrowse(amount: Decimal(1), originFilter: originPart, targetFilter: targetPart, context: context)
     }
 
     // MARK: - Grammar Parser
@@ -307,7 +431,6 @@ public enum QueryEvaluator {
 
         guard !rem.isEmpty else { return nil }
 
-        // Normalize `=` connector when attached without spaces (`100oz=kg` -> `100oz = kg`)
         let normalizedRem = rem.replacingOccurrences(of: "=", with: " = ")
         let words = normalizedRem.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
         guard !words.isEmpty else { return nil }
@@ -323,9 +446,7 @@ public enum QueryEvaluator {
             )
         }
 
-        // Case C: Explicit connector/stop word present (`100 us dollars in mexican pesos`, `200 metros a km`, `100oz = kg`)
-        // Careful: `in` can be either the stop word `in` OR the unit `in` (inch)!
-        // If `in` is at index 0 (`10 in to cm`), index 0 is NOT a connector.
+        // Case C: Explicit connector/stop word present
         for i in 1..<(words.count - 1) {
             let wLower = words[i].lowercased()
             if lexicon.stopWords.contains(wLower) {
@@ -342,7 +463,6 @@ public enum QueryEvaluator {
         }
 
         // Case D: No stop word (`100km m`, `100 usd mxn`, `100¥ €`, `2500 usd eth`, `100 canadian dollars mxn`)
-        // Try splitting at every word boundary `k` and pick the first valid split; default to (first, rest).
         if words.count == 2 {
             return ParsedConversion(
                 amount: lexed.decimal,
@@ -353,7 +473,6 @@ public enum QueryEvaluator {
             )
         }
 
-        // Multi-word without connector: check longest valid origin phrase first
         let emptyRates = RateSnapshot()
         for k in stride(from: words.count - 1, through: 1, by: -1) {
             let lhs = words[0..<k].joined(separator: " ")
@@ -371,7 +490,6 @@ public enum QueryEvaluator {
             }
         }
 
-        // Maybe the entire phrase is a single multi-word currency/unit with no target (`100 canadian dollars`)
         return ParsedConversion(
             amount: lexed.decimal,
             doubleValue: lexed.doubleValue,

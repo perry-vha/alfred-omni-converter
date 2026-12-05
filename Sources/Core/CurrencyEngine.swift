@@ -7,16 +7,36 @@ public struct ResolvedCurrency: Equatable {
 }
 
 public enum CurrencyEngine {
-    /// Resolves a currency or crypto token (symbol, ISO code, curated/live crypto ticker, or alias).
-    /// When `allowAllCrypto` is false (keywordless mode), only curated crypto + lexicon aliases match.
-    /// When `allowAllCrypto` is true (`cur` mode), any ticker present in `rates.crypto` also matches.
+    /// Hand-rolled relative age label (no DateFormatter/RelativeDateTimeFormatter on hot path).
+    public static func ageLabel(_ updatedAt: Date, now: Date) -> String {
+        let s = max(0, now.timeIntervalSince(updatedAt))
+        switch s {
+        case ..<90:      return "just now"
+        case ..<5_400:   return "\(Int((s / 60).rounded()))m ago"
+        case ..<129_600: return "\(Int((s / 3_600).rounded()))h ago"
+        default:         return "\(Int((s / 86_400).rounded()))d ago"
+        }
+    }
+
+    public static func icon(for currency: ResolvedCurrency) -> AlfredIcon {
+        if !currency.isCrypto {
+            return AlfredIcon(path: "images/flags/\(currency.code).png")
+        }
+        if CurrencyData.curatedCryptoNames[currency.code] != nil {
+            return AlfredIcon(path: "images/crypto/\(currency.code).png")
+        }
+        return AlfredIcon(path: "images/crypto/_GENERIC.png")
+    }
+
+    /// Resolves a currency or crypto token (symbol, custom alias, ISO code, curated/live crypto ticker, or alias).
     public static func resolve(
         _ rawToken: String,
         lexicon: Lexicon,
         rates: RateSnapshot,
         allowAllCrypto: Bool
     ) -> ResolvedCurrency? {
-        let token = rawToken.trimmingCharacters(in: .whitespaces)
+        let aliased = lexicon.applyCustomAlias(rawToken)
+        let token = aliased.trimmingCharacters(in: .whitespaces)
         guard !token.isEmpty else { return nil }
 
         // 1. Exact currency symbol (`$`, `€`, `£`, `¥`, `C$`, `R$`, `₿`, etc.)
@@ -92,8 +112,9 @@ public enum CurrencyEngine {
         amount: Decimal,
         from origin: ResolvedCurrency,
         to target: ResolvedCurrency,
-        rates: RateSnapshot
-    ) -> (converted: Decimal, singleUnitRate: Decimal, subtitleNote: String)? {
+        rates: RateSnapshot,
+        now: Date
+    ) -> (converted: Decimal, singleUnitRate: Decimal, ageNote: String, attribution: String)? {
         guard let (originRate, originSnap) = ratePerUSD(for: origin, rates: rates),
               let (targetRate, targetSnap) = ratePerUSD(for: target, rates: rates),
               originRate > 0 else {
@@ -103,27 +124,21 @@ public enum CurrencyEngine {
         let singleUnitRate = targetRate / originRate
         let converted = amount * singleUnitRate
 
-        let note = timestampNote(originSnap: originSnap, targetSnap: targetSnap)
-        return (converted, singleUnitRate, note)
-    }
+        // Use the older of the two snapshots for the concise relative age note
+        let olderSnap = originSnap.updatedAt <= targetSnap.updatedAt ? originSnap : targetSnap
+        let age = ageLabel(olderSnap.updatedAt, now: now)
+        let ageNote = olderSnap.isBundledSeed ? "offline · bundled rates, \(age)" : age
 
-    private static let shortDateFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateStyle = .short
-        df.timeStyle = .short
-        return df
-    }()
-
-    private static func timestampNote(originSnap: RateSourceSnapshot, targetSnap: RateSourceSnapshot) -> String {
-        func label(_ snap: RateSourceSnapshot) -> String {
-            let d = shortDateFormatter.string(from: snap.updatedAt)
-            return snap.isBundledSeed ? "bundled rates from \(d)" : "\(snap.source) \(d)"
+        let attribution: String
+        if originSnap.source == targetSnap.source {
+            attribution = "\(originSnap.source) · \(age)"
+        } else {
+            let a1 = ageLabel(originSnap.updatedAt, now: now)
+            let a2 = ageLabel(targetSnap.updatedAt, now: now)
+            attribution = "\(originSnap.source) (\(a1)) · \(targetSnap.source) (\(a2))"
         }
 
-        if originSnap.source == targetSnap.source && originSnap.updatedAt == targetSnap.updatedAt {
-            return label(originSnap)
-        }
-        return "\(label(originSnap)) · \(label(targetSnap))"
+        return (converted, singleUnitRate, ageNote, attribution)
     }
 
     public static func makeResultItem(
@@ -132,7 +147,7 @@ public enum CurrencyEngine {
         to target: ResolvedCurrency,
         context: EvaluationContext
     ) -> AlfredItem? {
-        guard let res = convert(amount: amount, from: origin, to: target, rates: context.rates) else {
+        guard let res = convert(amount: amount, from: origin, to: target, rates: context.rates, now: context.now) else {
             return nil
         }
 
@@ -152,12 +167,18 @@ public enum CurrencyEngine {
             settings: context.settings,
             locale: context.locale
         )
+        let inputFormatted = Formatting.formatDecimal(
+            amount,
+            decimals: origin.isCrypto ? -1 : 2,
+            isCrypto: origin.isCrypto,
+            settings: context.settings,
+            locale: context.locale
+        )
 
         let title = "\(formatted) \(target.code)"
-        let subtitle = "\(origin.name) → \(target.name)  (\(res.subtitleNote))"
+        let subtitle = "\(origin.name) → \(target.name) · 1 \(origin.code) = \(rateFormatted) \(target.code) · \(res.ageNote)"
+        let largeType = "\(inputFormatted) \(origin.code) = \(formatted) \(target.code)\n1 \(origin.code) = \(rateFormatted) \(target.code) · \(res.attribution)"
         let copyArg = formatted
-
-        let icon: AlfredIcon? = !target.isCrypto ? AlfredIcon(path: "images/flags/\(target.code).png") : nil
 
         return AlfredItem(
             uid: "\(origin.code)->\(target.code)",
@@ -166,7 +187,8 @@ public enum CurrencyEngine {
             arg: copyArg,
             autocomplete: "\(Formatting.formatRawDecimal(amount)) \(origin.code) to \(target.code)",
             valid: true,
-            icon: icon,
+            icon: icon(for: target),
+            text: AlfredText(copy: nil, largetype: largeType),
             mods: Formatting.buildMods(
                 formattedArg: copyArg,
                 rawArg: raw,
@@ -200,7 +222,7 @@ public enum CurrencyEngine {
         return targets.compactMap { makeResultItem(amount: amount, from: origin, to: $0, context: context) }
     }
 
-    /// Interactive browsing for `cur` keyword (preserves Currency Converter's discoverability + adds crypto!).
+    /// Interactive browsing for `cur` keyword. Never returns `[]`.
     public static func interactiveBrowse(
         amount: Decimal,
         originFilter: String,
@@ -218,7 +240,7 @@ public enum CurrencyEngine {
                     subtitle: entry.name + (entry.isCrypto ? " (Crypto)" : ""),
                     autocomplete: "\(amountStr) \(entry.code) to ",
                     valid: false,
-                    icon: entry.isCrypto ? nil : AlfredIcon(path: "images/flags/\(entry.code).png")
+                    icon: icon(for: entry)
                 )
             }
         }
@@ -228,7 +250,6 @@ public enum CurrencyEngine {
             let tf = (targetFilter ?? "").trimmingCharacters(in: .whitespaces).lowercased()
             let targets: [ResolvedCurrency]
             if tf.isEmpty {
-                // Bubble base currencies + popular fiat + popular crypto first
                 targets = allEntries.filter { $0.code != exactOrigin.code }
             } else if let exactTarget = resolve(tf, lexicon: context.lexicon, rates: context.rates, allowAllCrypto: true),
                       exactTarget.code != exactOrigin.code {
@@ -239,7 +260,17 @@ public enum CurrencyEngine {
                     (e.code.lowercased().hasPrefix(tf) || e.name.lowercased().contains(tf))
                 }
             }
-            return targets.prefix(40).compactMap { makeResultItem(amount: amount, from: exactOrigin, to: $0, context: context) }
+            let rows = targets.prefix(40).compactMap { makeResultItem(amount: amount, from: exactOrigin, to: $0, context: context) }
+            if rows.isEmpty {
+                let noRates = ratePerUSD(for: exactOrigin, rates: context.rates) == nil
+                return [AlfredItem(
+                    title: noRates ? "No rates available for \(exactOrigin.code)" : "No currency matching “\(tf)”",
+                    subtitle: noRates ? "Check your connection; rates refresh automatically" : "Try a code or name: EUR, yen, bitcoin",
+                    valid: false,
+                    icon: icon(for: exactOrigin)
+                )]
+            }
+            return rows
         }
 
         // Partial origin filter
@@ -248,7 +279,11 @@ public enum CurrencyEngine {
             e.code.lowercased().hasPrefix(q) || e.name.lowercased().contains(q)
         }
         if matches.isEmpty {
-            return [AlfredItem(title: "Input a Valid Currency or Crypto", subtitle: "Examples: USD, EUR, BTC, ETH, SOL", valid: false)]
+            return [AlfredItem(
+                title: "No currency matching “\(originFilter)”",
+                subtitle: "Examples: USD, EUR, GBP, BTC, ETH, SOL",
+                valid: false
+            )]
         }
         return matches.prefix(40).map { entry in
             AlfredItem(
@@ -257,7 +292,7 @@ public enum CurrencyEngine {
                 subtitle: entry.name + (entry.isCrypto ? " (Crypto)" : ""),
                 autocomplete: "\(amountStr) \(entry.code) to ",
                 valid: false,
-                icon: entry.isCrypto ? nil : AlfredIcon(path: "images/flags/\(entry.code).png")
+                icon: icon(for: entry)
             )
         }
     }

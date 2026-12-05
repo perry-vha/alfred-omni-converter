@@ -3,6 +3,7 @@ import Foundation
 public struct LexiconFile: Codable {
     public var language: String?
     public var stop_words: [String]?
+    public var tax_words: [String]?
     public var unit_aliases: [String: String]?
     public var currency_aliases: [String: String]?
     public var crypto_aliases: [String: String]?
@@ -19,11 +20,24 @@ public struct PercentageWords: Codable, Equatable {
     public var as_pct_of: [String]?
 }
 
+public struct CustomAliasStats: Equatable {
+    public var loaded: Int = 0
+    public var ignored: Int = 0
+
+    public init(loaded: Int = 0, ignored: Int = 0) {
+        self.loaded = loaded
+        self.ignored = ignored
+    }
+}
+
 public struct Lexicon {
     public var stopWords: Set<String>
+    public var taxWords: Set<String>
     public var unitAliases: [String: String]        // lowercased alias -> canonical symbol
     public var currencyAliases: [String: String]    // lowercased alias -> ISO code
     public var cryptoAliases: [String: String]      // lowercased alias -> ticker
+    public var customAliases: [String: String]      // lowercased user alias -> raw target (resolved lazily)
+    public var customAliasStats: CustomAliasStats
     public var currencySymbols: [String: String]    // exact symbol -> ISO/crypto code
     public private(set) var sortedCurrencySymbols: [String]
     public var timeWords: [String: String]          // lowercased phrase -> canonical key
@@ -35,9 +49,12 @@ public struct Lexicon {
 
     public init(
         stopWords: Set<String> = ["to", "in", "as", "into", "=", "a", "en", "como", "till", "i", "som"],
+        taxWords: Set<String> = ["tax", "vat", "iva", "moms"],
         unitAliases: [String: String] = [:],
         currencyAliases: [String: String] = [:],
         cryptoAliases: [String: String] = [:],
+        customAliases: [String: String] = [:],
+        customAliasStats: CustomAliasStats = CustomAliasStats(),
         currencySymbols: [String: String] = [:],
         timeWords: [String: String] = [:],
         months: [String: Int] = [:],
@@ -47,9 +64,12 @@ public struct Lexicon {
         pctAsOf: [String] = ["as a % of", "as % of", "is what % of", "what % of", "como % de", "es qué % de", "som % av"]
     ) {
         self.stopWords = stopWords
+        self.taxWords = taxWords
         self.unitAliases = unitAliases
         self.currencyAliases = currencyAliases
         self.cryptoAliases = cryptoAliases
+        self.customAliases = customAliases
+        self.customAliasStats = customAliasStats
         self.currencySymbols = currencySymbols
         self.sortedCurrencySymbols = currencySymbols.keys.sorted { $0.count > $1.count }
         self.timeWords = timeWords
@@ -63,6 +83,9 @@ public struct Lexicon {
     public mutating func merge(_ file: LexiconFile) {
         if let sw = file.stop_words {
             for w in sw { stopWords.insert(w.lowercased()) }
+        }
+        if let tw = file.tax_words {
+            for w in tw { taxWords.insert(w.lowercased()) }
         }
         if let ua = file.unit_aliases {
             for (k, v) in ua { unitAliases[k.lowercased()] = v }
@@ -91,13 +114,48 @@ public struct Lexicon {
         }
     }
 
-    public static func load(bundledDir: URL?, language: String, userAliasesURL: URL? = nil) -> Lexicon {
+    /// Parses the Alfred `custom_aliases` textarea (`alias = target` per line; `#` lines ignored).
+    /// Rejects aliases shadowing stop words, tax words, or pure numbers. Wins over `aliases.json`.
+    public mutating func mergeTextareaAliases(_ raw: String) {
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let eqIdx = line.firstIndex(of: "=") else {
+                customAliasStats.ignored += 1
+                continue
+            }
+            let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces).lowercased()
+            let val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if key.isEmpty || val.isEmpty
+                || stopWords.contains(key)
+                || taxWords.contains(key)
+                || Double(key) != nil
+            {
+                customAliasStats.ignored += 1
+                continue
+            }
+            customAliases[key] = val
+            customAliasStats.loaded += 1
+        }
+    }
+
+    /// Resolves a token through user `customAliases` (1 hop, lazy) if present.
+    public func applyCustomAlias(_ token: String) -> String {
+        let low = token.trimmingCharacters(in: .whitespaces).lowercased()
+        return customAliases[low] ?? token
+    }
+
+    public static func load(
+        bundledDir: URL?,
+        language: String,
+        userAliasesURL: URL? = nil,
+        textareaAliases: String = ""
+    ) -> Lexicon {
         var lex = Lexicon()
         let decoder = JSONDecoder()
 
         if let dir = bundledDir {
-            // Always load English base first so English works regardless of chosen language,
-            // then load other bundled languages, with the active language last (highest priority).
             let orderedLangs = ["en", "es", "sv"].filter { $0 != language } + [language]
             for lang in orderedLangs {
                 let url = dir.appendingPathComponent("\(lang).json")
@@ -108,17 +166,20 @@ public struct Lexicon {
             }
         }
 
+        // Legacy/fallback aliases.json
         if let userURL = userAliasesURL,
            let data = try? Data(contentsOf: userURL),
            let parsed = try? decoder.decode(LexiconFile.self, from: data) {
             lex.merge(parsed)
         }
 
+        // Alfred 5 Custom Aliases textarea wins over aliases.json
+        lex.mergeTextareaAliases(textareaAliases)
+
         return lex
     }
 
     public static func defaultLexicon() -> Lexicon {
-        // Fallback minimal lexicon when running without bundled JSON directory
         return Lexicon(
             currencySymbols: [
                 "$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY",

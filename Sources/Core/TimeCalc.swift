@@ -1,6 +1,9 @@
 import Foundation
 
 public enum TimeEngine {
+    private static let timeIcon = AlfredIcon(path: "images/domains/time.png")
+    private static let shortWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
     public static func evaluate(_ rawQuery: String, context: EvaluationContext) -> [AlfredItem] {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var cal = Calendar(identifier: .gregorian)
@@ -12,8 +15,8 @@ public enum TimeEngine {
 
         let lower = q.lowercased()
 
-        // 1. Unix timestamp (10-digit seconds or 13-digit milliseconds, or any pure integer >= 100000)
-        if q.allSatisfy({ $0.isNumber || $0 == "-" }), let ts = Double(q) {
+        // 1. Unix timestamp (require |ts| >= 100_000 so `time 2026` or `time 5` doesn't parse as 1970)
+        if q.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "-" }), let ts = Double(q), abs(ts) >= 100_000 {
             let isMillis = abs(ts) >= 1_000_000_000_000
             let date = Date(timeIntervalSince1970: isMillis ? ts / 1000.0 : ts)
             let kind = isMillis ? "Unix timestamp (ms)" : "Unix timestamp (s)"
@@ -77,7 +80,8 @@ public enum TimeEngine {
         return [AlfredItem(
             title: "Calculate Time",
             subtitle: "Try: time +15 days, time +3 workdays, time days until 31 december, time 1577836800",
-            valid: false
+            valid: false,
+            icon: timeIcon
         )]
     }
 
@@ -308,6 +312,8 @@ public enum TimeEngine {
                 subtitle: "Calendar days (\(workdays) workdays · \(weeksStr) weeks)",
                 arg: "\(totalDays)",
                 valid: true,
+                icon: timeIcon,
+                text: AlfredText(copy: nil, largetype: "\(totalDays) days\n\(workdays) workdays · \(weeksStr) weeks · \(totalHours) hours"),
                 mods: Formatting.buildMods(formattedArg: "\(totalDays) days", rawArg: "\(totalDays)")
             ),
             AlfredItem(
@@ -316,6 +322,8 @@ public enum TimeEngine {
                 subtitle: "Business days (Mon–Fri)",
                 arg: "\(workdays)",
                 valid: true,
+                icon: timeIcon,
+                text: AlfredText(copy: nil, largetype: "\(workdays) workdays (Mon–Fri)\n\(totalDays) calendar days"),
                 mods: Formatting.buildMods(formattedArg: "\(workdays) workdays", rawArg: "\(workdays)")
             ),
             AlfredItem(
@@ -324,14 +332,42 @@ public enum TimeEngine {
                 subtitle: "Total hours",
                 arg: "\(totalHours)",
                 valid: true,
+                icon: timeIcon,
+                text: AlfredText(copy: nil, largetype: "\(totalHours) hours\n\(totalDays) days"),
                 mods: Formatting.buildMods(formattedArg: "\(totalHours) hours", rawArg: "\(totalHours)")
             ),
         ]
     }
 
+    private static func relativeDistance(_ target: Date, from now: Date, cal: Calendar) -> String {
+        let secs = target.timeIntervalSince(now)
+        if abs(secs) < 60 { return "now" }
+        let d1 = cal.startOfDay(for: now)
+        let d2 = cal.startOfDay(for: target)
+        let dayDiff = cal.dateComponents([.day], from: d1, to: d2).day ?? 0
+        if dayDiff == 0 {
+            let hrs = Int((abs(secs) / 3600).rounded())
+            if hrs >= 1 {
+                return secs > 0 ? "in \(hrs)h" : "\(hrs)h ago"
+            }
+            let mins = Int((abs(secs) / 60).rounded())
+            return secs > 0 ? "in \(mins)m" : "\(mins)m ago"
+        }
+        if dayDiff == 1 { return "tomorrow" }
+        if dayDiff == -1 { return "yesterday" }
+        return dayDiff > 0 ? "in \(dayDiff) days" : "\(-dayDiff) days ago"
+    }
+
     private static func formatDateItems(_ date: Date, label: String, context: EvaluationContext) -> [AlfredItem] {
         var items: [AlfredItem] = []
-        let tzName = context.timeZone.identifier
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = context.timeZone
+
+        let wdIdx = max(0, min(6, cal.component(.weekday, from: date) - 1))
+        let wd = shortWeekdays[wdIdx]
+        let rel = relativeDistance(date, from: context.now, cal: cal)
+        let tzAbbr = context.timeZone.abbreviation(for: date) ?? context.timeZone.identifier
+        let meta = "\(wd) · \(rel) · \(tzAbbr)"
 
         for (idx, pattern) in context.settings.dateFormats.enumerated() {
             let df = cachedDateFormatter(format: pattern, timeZone: context.timeZone, locale: context.locale)
@@ -339,20 +375,40 @@ public enum TimeEngine {
             items.append(AlfredItem(
                 uid: "time-fmt-\(idx)",
                 title: formatted,
-                subtitle: "\(label) (\(tzName))",
+                subtitle: "\(label) · \(meta)",
                 arg: formatted,
                 valid: true,
+                icon: timeIcon,
+                text: AlfredText(copy: nil, largetype: "\(formatted)\n\(label) · \(meta)"),
                 mods: Formatting.buildMods(formattedArg: formatted, rawArg: formatted)
             ))
         }
+
+        // ISO 8601 row with numeric timezone offset
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.timeZone = context.timeZone
+        isoFormatter.formatOptions = [.withInternetDateTime]
+        let isoStr = isoFormatter.string(from: date)
+        items.append(AlfredItem(
+            uid: "time-iso8601",
+            title: isoStr,
+            subtitle: "ISO 8601 · \(meta)",
+            arg: isoStr,
+            valid: true,
+            icon: timeIcon,
+            text: AlfredText(copy: nil, largetype: "\(isoStr)\n\(label) · \(meta)"),
+            mods: Formatting.buildMods(formattedArg: isoStr, rawArg: isoStr)
+        ))
 
         let unixSec = String(Int64(date.timeIntervalSince1970))
         items.append(AlfredItem(
             uid: "time-unix",
             title: unixSec,
-            subtitle: "Unix timestamp (seconds) — \(label)",
+            subtitle: "Unix timestamp (seconds) · \(label)",
             arg: unixSec,
             valid: true,
+            icon: timeIcon,
+            text: AlfredText(copy: nil, largetype: "\(unixSec)\nUnix timestamp (s) · \(isoStr)"),
             mods: Formatting.buildMods(formattedArg: unixSec, rawArg: unixSec)
         ))
 

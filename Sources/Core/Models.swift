@@ -22,6 +22,16 @@ public struct AlfredIcon: Codable, Equatable {
     }
 }
 
+public struct AlfredText: Codable, Equatable {
+    public var copy: String?
+    public var largetype: String?
+
+    public init(copy: String? = nil, largetype: String? = nil) {
+        self.copy = copy
+        self.largetype = largetype
+    }
+}
+
 public struct AlfredItem: Codable, Equatable {
     public var uid: String?
     public var title: String
@@ -30,6 +40,7 @@ public struct AlfredItem: Codable, Equatable {
     public var autocomplete: String?
     public var valid: Bool?
     public var icon: AlfredIcon?
+    public var text: AlfredText?
     public var mods: [String: AlfredMod]?
 
     public init(
@@ -40,6 +51,7 @@ public struct AlfredItem: Codable, Equatable {
         autocomplete: String? = nil,
         valid: Bool? = true,
         icon: AlfredIcon? = nil,
+        text: AlfredText? = nil,
         mods: [String: AlfredMod]? = nil
     ) {
         self.uid = uid
@@ -49,6 +61,7 @@ public struct AlfredItem: Codable, Equatable {
         self.autocomplete = autocomplete
         self.valid = valid
         self.icon = icon
+        self.text = text
         self.mods = mods
     }
 }
@@ -100,12 +113,13 @@ public struct Settings: Equatable {
     public var baseCurrencies: [String]
     public var dataStorageBinaryMode: Bool
     public var pixelsBase: Double
-    public var vatPercentage: Decimal
+    public var vatPercentage: Decimal? // nil = not configured
     public var timezoneIdentifier: String?
     public var dateFormats: [String]
     public var currencyCacheHours: Double
     public var cryptoCacheHours: Double
     public var coinMarketCapAPIKey: String?
+    public var customAliasesRaw: String
 
     public init(
         language: String = "en",
@@ -121,12 +135,13 @@ public struct Settings: Equatable {
         baseCurrencies: [String] = ["USD", "EUR"],
         dataStorageBinaryMode: Bool = false,
         pixelsBase: Double = 16.0,
-        vatPercentage: Decimal = 16,
+        vatPercentage: Decimal? = 16,
         timezoneIdentifier: String? = nil,
         dateFormats: [String] = ["d MMMM, yyyy, h:mm:ss a"],
         currencyCacheHours: Double = 12,
         cryptoCacheHours: Double = 1,
-        coinMarketCapAPIKey: String? = nil
+        coinMarketCapAPIKey: String? = nil,
+        customAliasesRaw: String = ""
     ) {
         self.language = language
         self.decimalSeparator = decimalSeparator
@@ -147,10 +162,11 @@ public struct Settings: Equatable {
         self.currencyCacheHours = currencyCacheHours
         self.cryptoCacheHours = cryptoCacheHours
         self.coinMarketCapAPIKey = coinMarketCapAPIKey
+        self.customAliasesRaw = customAliasesRaw
     }
 
     public static func fromEnvironment(_ env: [String: String]) -> Settings {
-        var s = Settings()
+        var s = Settings(numberOutputFormat: .locale, vatPercentage: nil)
         if let lang = env["language"], !lang.isEmpty {
             s.language = String(lang.prefix(2)).lowercased()
         }
@@ -197,9 +213,18 @@ public struct Settings: Equatable {
             }
         }
         if let vat = env["vat_value"] {
-            let cleaned = vat.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)
-            if let v = Decimal(string: cleaned), v >= 0 {
+            let cleaned = vat
+                .replacingOccurrences(of: "%", with: "")
+                .replacingOccurrences(of: ",", with: ".")
+                .trimmingCharacters(in: .whitespaces)
+            if cleaned.isEmpty {
+                s.vatPercentage = nil
+            } else if Double(cleaned) != nil,
+                      let v = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")),
+                      v >= 0 {
                 s.vatPercentage = v
+            } else {
+                s.vatPercentage = nil
             }
         }
         if let tz = env["timezone"], !tz.isEmpty, tz.lowercased() != "none", tz.lowercased() != "system" {
@@ -220,6 +245,9 @@ public struct Settings: Equatable {
         if let cmc = env["apikey_coinmarket"], !cmc.trimmingCharacters(in: .whitespaces).isEmpty {
             s.coinMarketCapAPIKey = cmc.trimmingCharacters(in: .whitespaces)
         }
+        if let aliases = env["custom_aliases"] {
+            s.customAliasesRaw = aliases
+        }
         return s
     }
 }
@@ -229,7 +257,8 @@ public enum QueryMode: String, Equatable {
     case units      // conv
     case currency   // cur (fiat + crypto)
     case time       // time
-    case vat        // vat
+    case vat        // vat / tax
+    case status     // omni utility menu
 }
 
 public struct RateSourceSnapshot: Codable, Equatable {

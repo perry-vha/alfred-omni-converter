@@ -28,13 +28,17 @@ func main() {
         rateCache.performBackgroundRefresh()
         return
     }
+    if args.first == "--force-refresh" {
+        print(rateCache.forceRefreshNow())
+        return
+    }
     if args.first == "--clear-cache" {
         rateCache.clearAll()
-        print("Cache cleared.")
+        print("Exchange rate cache cleared.")
         return
     }
 
-    // Parse CLI flags: [--mode auto|units|currency|time|vat] [--prefix <str>] <query>
+    // Parse CLI flags: [--mode auto|units|currency|time|vat|status] [--prefix <str>] <query>
     var mode: QueryMode = .auto
     var prefix = ""
     var queryParts: [String] = []
@@ -55,6 +59,15 @@ func main() {
 
     let rawQuery = prefix + queryParts.joined(separator: " ")
 
+    // Fast path: in auto mode, reject pure arithmetic or single-char prefixes BEFORE touching lexicon or disk!
+    if mode == .auto {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < 2 || NumberLexer.isPureArithmetic(trimmed) {
+            print("{\"items\":[]}")
+            return
+        }
+    }
+
     // Locate bundled lexicon directory next to the executable (`./lexicon`)
     let execURL = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath()
     let bundledLexiconDir = execURL.deletingLastPathComponent().appendingPathComponent("lexicon", isDirectory: true)
@@ -62,31 +75,35 @@ func main() {
     let lexicon = Lexicon.load(
         bundledDir: FileManager.default.fileExists(atPath: bundledLexiconDir.path) ? bundledLexiconDir : nil,
         language: settings.language,
-        userAliasesURL: userAliasesURL
+        userAliasesURL: userAliasesURL,
+        textareaAliases: settings.customAliasesRaw
     )
 
     let locale = Locale.current
     let tz = settings.timezoneIdentifier.flatMap { TimeZone(identifier: $0) } ?? TimeZone.current
 
-    // Determine whether this query even needs fiat/crypto rates
-    let needs = QueryEvaluator.detectRateNeeds(
-        query: rawQuery,
-        mode: mode,
-        lexicon: lexicon,
-        settings: settings,
-        locale: locale
-    )
-
     var rateSnapshot = RateSnapshot()
     var pendingFetch = false
-    if needs.needsFiat || needs.needsCrypto {
-        let loaded = rateCache.loadSnapshot(
-            needsFiat: needs.needsFiat,
-            needsCrypto: needs.needsCrypto,
-            allowSyncOnCold: true
+
+    if mode == .status {
+        rateSnapshot = rateCache.peekCachedSnapshot()
+    } else {
+        let needs = QueryEvaluator.detectRateNeeds(
+            query: rawQuery,
+            mode: mode,
+            lexicon: lexicon,
+            settings: settings,
+            locale: locale
         )
-        rateSnapshot = loaded.snapshot
-        pendingFetch = loaded.pendingFetch
+        if needs.needsFiat || needs.needsCrypto {
+            let loaded = rateCache.loadSnapshot(
+                needsFiat: needs.needsFiat,
+                needsCrypto: needs.needsCrypto,
+                allowSyncOnCold: true
+            )
+            rateSnapshot = loaded.snapshot
+            pendingFetch = loaded.pendingFetch
+        }
     }
 
     let ctx = EvaluationContext(
