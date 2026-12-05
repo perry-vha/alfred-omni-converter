@@ -1,0 +1,337 @@
+import Foundation
+
+public enum TimeEngine {
+    public static func evaluate(_ rawQuery: String, context: EvaluationContext) -> [AlfredItem] {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = context.timeZone
+
+        if q.isEmpty {
+            return formatDateItems(context.now, label: "Current Time", context: context)
+        }
+
+        let lower = q.lowercased()
+
+        // 1. Unix timestamp (10-digit seconds or 13-digit milliseconds, or any pure integer >= 100000)
+        if q.allSatisfy({ $0.isNumber || $0 == "-" }), let ts = Double(q) {
+            let isMillis = abs(ts) >= 1_000_000_000_000
+            let date = Date(timeIntervalSince1970: isMillis ? ts / 1000.0 : ts)
+            let kind = isMillis ? "Unix timestamp (ms)" : "Unix timestamp (s)"
+            return formatDateItems(date, label: kind, context: context)
+        }
+
+        // 2. Start / End of year (`start of year`, `start of 2026`, `inicio de 2026`, `end of 2026`, `fin de 2026`)
+        for (phrase, canonical) in context.lexicon.timeWords where canonical == "start_of" || canonical == "end_of" {
+            if lower.hasPrefix(phrase) {
+                let rest = String(q.dropFirst(phrase.count)).trimmingCharacters(in: .whitespaces).lowercased()
+                let year: Int
+                if let explicit = Int(rest), explicit >= 1 && explicit <= 9999 {
+                    year = explicit
+                } else {
+                    year = cal.component(.year, from: context.now)
+                }
+                var comps = DateComponents()
+                comps.year = year
+                if canonical == "start_of" {
+                    comps.month = 1; comps.day = 1; comps.hour = 0; comps.minute = 0; comps.second = 0
+                } else {
+                    comps.month = 12; comps.day = 31; comps.hour = 23; comps.minute = 59; comps.second = 59
+                }
+                if let d = cal.date(from: comps) {
+                    let lbl = canonical == "start_of" ? "Start of \(year)" : "End of \(year)"
+                    return formatDateItems(d, label: lbl, context: context)
+                }
+            }
+        }
+
+        // 3. Days until date (`days until 31 december`, `días hasta 31 diciembre`, `dagar till 31 december`)
+        for (phrase, canonical) in context.lexicon.timeWords where canonical == "days_until" {
+            if lower.hasPrefix(phrase) {
+                let datePart = String(q.dropFirst(phrase.count)).trimmingCharacters(in: .whitespaces)
+                if let targetDate = parseAbsoluteDate(datePart, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: true) {
+                    return diffItems(from: startOfDay(context.now, cal: cal), to: startOfDay(targetDate, cal: cal), cal: cal, context: context)
+                }
+            }
+        }
+
+        // 4. Relative math (`+15 days`, `now plus 6 hours`, `today + 3 workdays`, `-2 weeks`, `ahora más 3 horas`)
+        if let relItems = tryRelativeOffset(q, cal: cal, context: context) {
+            return relItems
+        }
+
+        // 5. Date difference (`25 December, 2026 - 31 December, 2026` or `2026-12-25 - 2026-12-31`)
+        if let dashRange = q.range(of: " - ") {
+            let lhs = String(q[..<dashRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let rhs = String(q[dashRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if let d1 = parseAbsoluteDate(lhs, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false),
+               let d2 = parseAbsoluteDate(rhs, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false) {
+                return diffItems(from: d1, to: d2, cal: cal, context: context)
+            }
+        }
+
+        // 6. Single absolute date info (`31 December, 2026 18:00:00`, `2026-12-31`)
+        if let parsed = parseAbsoluteDate(q, calendar: cal, now: context.now, lexicon: context.lexicon, preferFuture: false) {
+            return formatDateItems(parsed, label: "Parsed Date", context: context)
+        }
+
+        return [AlfredItem(
+            title: "Calculate Time",
+            subtitle: "Try: time +15 days, time +3 workdays, time days until 31 december, time 1577836800",
+            valid: false
+        )]
+    }
+
+    // MARK: - Relative Offsets
+
+    private static func tryRelativeOffset(_ raw: String, cal: Calendar, context: EvaluationContext) -> [AlfredItem]? {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        var baseDate = context.now
+
+        let lower = s.lowercased()
+        // Optional leading anchor: now / today / tomorrow / yesterday (localized via lexicon)
+        for (word, canonical) in context.lexicon.timeWords where ["now", "today", "tomorrow", "yesterday"].contains(canonical) {
+            if lower == word {
+                if canonical == "tomorrow", let d = cal.date(byAdding: .day, value: 1, to: baseDate) {
+                    return formatDateItems(d, label: "Tomorrow", context: context)
+                }
+                if canonical == "yesterday", let d = cal.date(byAdding: .day, value: -1, to: baseDate) {
+                    return formatDateItems(d, label: "Yesterday", context: context)
+                }
+                return formatDateItems(baseDate, label: canonical.capitalized, context: context)
+            }
+            if lower.hasPrefix(word + " ") {
+                if canonical == "tomorrow", let d = cal.date(byAdding: .day, value: 1, to: baseDate) { baseDate = d }
+                if canonical == "yesterday", let d = cal.date(byAdding: .day, value: -1, to: baseDate) { baseDate = d }
+                s = String(s.dropFirst(word.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+
+        // Parse sign (`+`, `-`, `plus`, `minus`, `más`, `menos`)
+        var sign = 1
+        let sLower = s.lowercased()
+        var matchedSign = false
+        for (word, canonical) in context.lexicon.timeWords where canonical == "+" || canonical == "-" {
+            if sLower.hasPrefix(word + " ") || (word.count == 1 && sLower.hasPrefix(word)) {
+                sign = (canonical == "-") ? -1 : 1
+                s = String(s.dropFirst(word.count)).trimmingCharacters(in: .whitespaces)
+                matchedSign = true
+                break
+            }
+        }
+        if !matchedSign {
+            if s.hasPrefix("+") {
+                sign = 1
+                s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+                matchedSign = true
+            } else if s.hasPrefix("-") {
+                sign = -1
+                s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+                matchedSign = true
+            }
+        }
+        guard matchedSign else { return nil }
+
+        // Parse integer amount
+        let digits = s.prefix(while: { $0.isNumber })
+        guard let amount = Int(digits), !digits.isEmpty else { return nil }
+        let unitPart = String(s.dropFirst(digits.count)).trimmingCharacters(in: .whitespaces).lowercased()
+        guard let canonicalUnit = context.lexicon.timeWords[unitPart] else { return nil }
+
+        let delta = sign * amount
+        let target: Date?
+        switch canonicalUnit {
+        case "year": target = cal.date(byAdding: .year, value: delta, to: baseDate)
+        case "month": target = cal.date(byAdding: .month, value: delta, to: baseDate)
+        case "week": target = cal.date(byAdding: .weekOfYear, value: delta, to: baseDate)
+        case "day": target = cal.date(byAdding: .day, value: delta, to: baseDate)
+        case "hour": target = cal.date(byAdding: .hour, value: delta, to: baseDate)
+        case "minute": target = cal.date(byAdding: .minute, value: delta, to: baseDate)
+        case "second": target = cal.date(byAdding: .second, value: delta, to: baseDate)
+        case "workday": target = addWorkdays(delta, to: baseDate, cal: cal)
+        default: target = nil
+        }
+
+        guard let resultDate = target else { return nil }
+        let op = sign > 0 ? "+" : "-"
+        return formatDateItems(resultDate, label: "\(op)\(amount) \(canonicalUnit)\(amount == 1 ? "" : "s")", context: context)
+    }
+
+    private static func addWorkdays(_ count: Int, to start: Date, cal: Calendar) -> Date {
+        var current = start
+        var remaining = abs(count)
+        let step = count >= 0 ? 1 : -1
+        while remaining > 0 {
+            guard let next = cal.date(byAdding: .day, value: step, to: current) else { break }
+            current = next
+            let wd = cal.component(.weekday, from: current)
+            // 1 = Sunday, 7 = Saturday in Gregorian calendar
+            if wd != 1 && wd != 7 {
+                remaining -= 1
+            }
+        }
+        return current
+    }
+
+    // MARK: - Absolute Date Parsing (Localized Lexicon + NSDataDetector)
+
+    private static func parseAbsoluteDate(
+        _ raw: String,
+        calendar: Calendar,
+        now: Date,
+        lexicon: Lexicon,
+        preferFuture: Bool
+    ) -> Date? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+
+        // 1. Try explicit `DD Month [YYYY]` or `Month DD [YYYY]` using localized lexicon months (supports en/es/sv!)
+        let cleaned = s.replacingOccurrences(of: ",", with: " ")
+        let tokens = cleaned.split(separator: " ").map { String($0) }
+        if tokens.count >= 2 && tokens.count <= 3 {
+            let t0Low = tokens[0].lowercased()
+            let t1Low = tokens[1].lowercased()
+            var day: Int? = nil
+            var month: Int? = nil
+            var year: Int? = nil
+
+            if let d = Int(tokens[0]), let m = lexicon.months[t1Low] {
+                day = d; month = m
+                if tokens.count == 3, let y = Int(tokens[2]) { year = y }
+            } else if let m = lexicon.months[t0Low], let d = Int(tokens[1]) {
+                month = m; day = d
+                if tokens.count == 3, let y = Int(tokens[2]) { year = y }
+            }
+
+            if let d = day, let m = month {
+                let currentYear = calendar.component(.year, from: now)
+                let chosenYear = year ?? currentYear
+                var comps = DateComponents(year: chosenYear, month: m, day: d)
+                if let candidate = calendar.date(from: comps) {
+                    if year == nil && preferFuture && startOfDay(candidate, cal: calendar) < startOfDay(now, cal: calendar) {
+                        comps.year = chosenYear + 1
+                        return calendar.date(from: comps) ?? candidate
+                    }
+                    return candidate
+                }
+            }
+        }
+
+        // 2. Try common explicit numeric formats (ISO, DMY, MDY)
+        let explicitFormats = [
+            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd",
+            "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy",
+            "MM/dd/yyyy HH:mm:ss", "MM/dd/yyyy",
+            "dd-MM-yyyy", "MM-dd-yyyy",
+            "d MMMM yyyy HH:mm:ss", "d MMMM yyyy"
+        ]
+        for f in explicitFormats {
+            let df = DateFormatter()
+            df.calendar = calendar
+            df.timeZone = calendar.timeZone
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = f
+            if let d = df.date(from: s) {
+                return d
+            }
+        }
+
+        // 3. Fallback to Apple's NSDataDetector(.date) for natural English dates
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue) {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            if let match = detector.firstMatch(in: s, options: [], range: range), let d = match.date {
+                return d
+            }
+        }
+
+        return nil
+    }
+
+    // MARK: - Formatting & Diffs
+
+    private static func startOfDay(_ date: Date, cal: Calendar) -> Date {
+        cal.startOfDay(for: date)
+    }
+
+    private static func diffItems(from d1: Date, to d2: Date, cal: Calendar, context: EvaluationContext) -> [AlfredItem] {
+        let earlier = min(d1, d2)
+        let later = max(d1, d2)
+        let comps = cal.dateComponents([.day, .hour], from: earlier, to: later)
+        let totalDays = comps.day ?? 0
+        let totalHours = Int(round(later.timeIntervalSince(earlier) / 3600.0))
+
+        // Count workdays between earlier and later
+        var workdays = 0
+        var cur = earlier
+        for _ in 0..<totalDays {
+            if let next = cal.date(byAdding: .day, value: 1, to: cur) {
+                cur = next
+                let wd = cal.component(.weekday, from: cur)
+                if wd != 1 && wd != 7 { workdays += 1 }
+            }
+        }
+
+        let weeks = Double(totalDays) / 7.0
+        let weeksStr = Formatting.formatDouble(weeks, maxFractionDigits: 2, settings: context.settings, locale: context.locale, allowScientific: false)
+
+        return [
+            AlfredItem(
+                uid: "time-diff-days",
+                title: "\(totalDays) days",
+                subtitle: "Calendar days (\(workdays) workdays · \(weeksStr) weeks)",
+                arg: "\(totalDays)",
+                valid: true,
+                mods: Formatting.buildMods(formattedArg: "\(totalDays) days", rawArg: "\(totalDays)")
+            ),
+            AlfredItem(
+                uid: "time-diff-workdays",
+                title: "\(workdays) workdays",
+                subtitle: "Business days (Mon–Fri)",
+                arg: "\(workdays)",
+                valid: true,
+                mods: Formatting.buildMods(formattedArg: "\(workdays) workdays", rawArg: "\(workdays)")
+            ),
+            AlfredItem(
+                uid: "time-diff-hours",
+                title: "\(totalHours) hours",
+                subtitle: "Total hours",
+                arg: "\(totalHours)",
+                valid: true,
+                mods: Formatting.buildMods(formattedArg: "\(totalHours) hours", rawArg: "\(totalHours)")
+            ),
+        ]
+    }
+
+    private static func formatDateItems(_ date: Date, label: String, context: EvaluationContext) -> [AlfredItem] {
+        var items: [AlfredItem] = []
+        let tzName = context.timeZone.identifier
+
+        for (idx, pattern) in context.settings.dateFormats.enumerated() {
+            let df = DateFormatter()
+            df.timeZone = context.timeZone
+            df.locale = context.locale
+            df.dateFormat = pattern
+            let formatted = df.string(from: date)
+            items.append(AlfredItem(
+                uid: "time-fmt-\(idx)",
+                title: formatted,
+                subtitle: "\(label) (\(tzName))",
+                arg: formatted,
+                valid: true,
+                mods: Formatting.buildMods(formattedArg: formatted, rawArg: formatted)
+            ))
+        }
+
+        let unixSec = String(Int64(date.timeIntervalSince1970))
+        items.append(AlfredItem(
+            uid: "time-unix",
+            title: unixSec,
+            subtitle: "Unix timestamp (seconds) — \(label)",
+            arg: unixSec,
+            valid: true,
+            mods: Formatting.buildMods(formattedArg: unixSec, rawArg: unixSec)
+        ))
+
+        return items
+    }
+}
